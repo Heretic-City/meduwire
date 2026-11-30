@@ -67,6 +67,27 @@ pub struct ContactRow {
     pub added_at: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct RoomRow {
+    pub room_id: [u8; 32],
+    pub name: String,
+    pub tier: String,
+    pub gate_rule_json: String,
+    pub my_role: String,
+    pub joined_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomMessageRow {
+    pub id: i64,
+    pub room_id: [u8; 32],
+    pub sender_routing_id: [u8; 32],
+    pub direction: String,
+    pub plaintext: String,
+    pub timestamp: u64,
+    pub counter: u64,
+}
+
 /// Retrieve (or generate+store) a 32-byte hex encryption key from the OS keyring.
 /// Returns `None` for in-memory/test usage or if the feature is unavailable.
 fn get_or_create_db_key() -> Option<String> {
@@ -193,6 +214,37 @@ impl Storage {
                 display_name TEXT NOT NULL,
                 blocked INTEGER NOT NULL DEFAULT 0,
                 added_at INTEGER NOT NULL
+            );
+
+            -- Phase 3 Gated Rooms
+            CREATE TABLE IF NOT EXISTS rooms (
+                room_id BLOB PRIMARY KEY,
+                name TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                gate_rule_json TEXT NOT NULL,
+                my_role TEXT NOT NULL,
+                joined_at INTEGER NOT NULL
+            );
+
+            -- Phase 3 Sender Keys per (room_id, sender_routing_id)
+            CREATE TABLE IF NOT EXISTS room_sender_keys (
+                room_id BLOB NOT NULL,
+                sender_routing_id BLOB NOT NULL,
+                key_id INTEGER NOT NULL,
+                chain_key BLOB NOT NULL,
+                counter INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (room_id, sender_routing_id)
+            );
+
+            -- Phase 3 Decrypted Room Messages
+            CREATE TABLE IF NOT EXISTS room_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id BLOB NOT NULL,
+                sender_routing_id BLOB NOT NULL,
+                direction TEXT NOT NULL CHECK (direction IN ('sent', 'received')),
+                plaintext TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                counter INTEGER NOT NULL
             );
             "#,
         )?;
@@ -658,6 +710,198 @@ impl Storage {
     pub fn delete_message(&self, msg_id: i64) -> Result<(), StorageError> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3 Gated Rooms & Sender Keys
+    // -----------------------------------------------------------------------
+
+    pub fn save_room(&self, room: &RoomRow) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO rooms (room_id, name, tier, gate_rule_json, my_role, joined_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(room_id) DO UPDATE SET
+                name = excluded.name,
+                tier = excluded.tier,
+                gate_rule_json = excluded.gate_rule_json,
+                my_role = excluded.my_role
+            "#,
+            params![
+                &room.room_id[..],
+                &room.name,
+                &room.tier,
+                &room.gate_rule_json,
+                &room.my_role,
+                room.joined_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_rooms(&self) -> Result<Vec<RoomRow>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT room_id, name, tier, gate_rule_json, my_role, joined_at FROM rooms ORDER BY joined_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id_vec: Vec<u8> = row.get(0)?;
+                let mut room_id = [0u8; 32];
+                if id_vec.len() == 32 {
+                    room_id.copy_from_slice(&id_vec);
+                }
+                Ok(RoomRow {
+                    room_id,
+                    name: row.get(1)?,
+                    tier: row.get(2)?,
+                    gate_rule_json: row.get(3)?,
+                    my_role: row.get(4)?,
+                    joined_at: row.get::<_, i64>(5)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_room(&self, room_id: &[u8; 32]) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM rooms WHERE room_id = ?1", params![&room_id[..]])?;
+        conn.execute("DELETE FROM room_sender_keys WHERE room_id = ?1", params![&room_id[..]])?;
+        conn.execute("DELETE FROM room_messages WHERE room_id = ?1", params![&room_id[..]])?;
+        Ok(())
+    }
+
+    pub fn save_sender_key(
+        &self,
+        room_id: &[u8; 32],
+        sender_routing_id: &[u8; 32],
+        key_id: u32,
+        chain_key: &[u8; 32],
+        counter: u64,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT INTO room_sender_keys (room_id, sender_routing_id, key_id, chain_key, counter)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(room_id, sender_routing_id) DO UPDATE SET
+                key_id = excluded.key_id,
+                chain_key = excluded.chain_key,
+                counter = excluded.counter
+            "#,
+            params![
+                &room_id[..],
+                &sender_routing_id[..],
+                key_id as i64,
+                &chain_key[..],
+                counter as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_sender_key(
+        &self,
+        room_id: &[u8; 32],
+        sender_routing_id: &[u8; 32],
+    ) -> Result<Option<(u32, [u8; 32], u64)>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT key_id, chain_key, counter FROM room_sender_keys WHERE room_id = ?1 AND sender_routing_id = ?2",
+        )?;
+        stmt.query_row(params![&room_id[..], &sender_routing_id[..]], |row| {
+            let key_id = row.get::<_, i64>(0)? as u32;
+            let ck_vec: Vec<u8> = row.get(1)?;
+            let counter = row.get::<_, i64>(2)? as u64;
+            let mut ck = [0u8; 32];
+            if ck_vec.len() == 32 {
+                ck.copy_from_slice(&ck_vec);
+            }
+            Ok((key_id, ck, counter))
+        })
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn save_room_message(
+        &self,
+        room_id: &[u8; 32],
+        sender_routing_id: &[u8; 32],
+        direction: &str,
+        plaintext: &str,
+        timestamp: u64,
+        counter: u64,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO room_messages (room_id, sender_routing_id, direction, plaintext, timestamp, counter) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &room_id[..],
+                &sender_routing_id[..],
+                direction,
+                plaintext,
+                timestamp as i64,
+                counter as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_room_messages(
+        &self,
+        room_id: &[u8; 32],
+        limit: usize,
+    ) -> Result<Vec<RoomMessageRow>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, room_id, sender_routing_id, direction, plaintext, timestamp, counter FROM room_messages WHERE room_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![&room_id[..], limit as i64], |row| {
+                let r_vec: Vec<u8> = row.get(1)?;
+                let s_vec: Vec<u8> = row.get(2)?;
+                let mut r_id = [0u8; 32];
+                let mut s_id = [0u8; 32];
+                if r_vec.len() == 32 {
+                    r_id.copy_from_slice(&r_vec);
+                }
+                if s_vec.len() == 32 {
+                    s_id.copy_from_slice(&s_vec);
+                }
+                Ok(RoomMessageRow {
+                    id: row.get(0)?,
+                    room_id: r_id,
+                    sender_routing_id: s_id,
+                    direction: row.get(3)?,
+                    plaintext: row.get(4)?,
+                    timestamp: row.get::<_, i64>(5)? as u64,
+                    counter: row.get::<_, i64>(6)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Clear all local account keys, certs, contacts, ratchets, and messages.
+    pub fn reset_all(&self) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            DELETE FROM device_keys;
+            DELETE FROM local_cert;
+            DELETE FROM peer_certs;
+            DELETE FROM ratchet_state;
+            DELETE FROM contacts;
+            DELETE FROM messages;
+            DELETE FROM rooms;
+            DELETE FROM room_sender_keys;
+            DELETE FROM room_messages;
+            "#,
+        )?;
         Ok(())
     }
 

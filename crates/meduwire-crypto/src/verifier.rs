@@ -253,6 +253,168 @@ impl IdentityVerifier for StarknetRpcVerifier {
     }
 }
 
+impl StarknetRpcVerifier {
+    /// Compute Starknet `sn_keccak` entry-point selector from function name.
+    pub fn sn_selector(name: &str) -> Felt {
+        use sha3::{Digest, Keccak256};
+        let mut digest: [u8; 32] = Keccak256::digest(name.as_bytes()).into();
+        digest[0] &= 0x03;
+        Felt::from_bytes_be(&digest)
+    }
+
+    /// Execute a read-only `starknet_call` against `contract` at `latest` block.
+    pub async fn starknet_call(
+        &self,
+        contract: &[u8; 32],
+        selector: Felt,
+        calldata: Vec<String>,
+    ) -> Result<Vec<Felt>, AuthError> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "starknet_call",
+            "params": {
+                "request": {
+                    "contract_address": format!("0x{}", hex::encode(contract)),
+                    "entry_point_selector": format!("{:#x}", selector),
+                    "calldata": calldata,
+                },
+                "block_id": "latest"
+            }
+        });
+        let resp: serde_json::Value = self
+            .http
+            .post(&self.rpc_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AuthError::VerificationFailed(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| AuthError::VerificationFailed(e.to_string()))?;
+
+        if let Some(err) = resp.get("error") {
+            return Err(AuthError::VerificationFailed(err.to_string()));
+        }
+
+        let arr = resp["result"]
+            .as_array()
+            .ok_or_else(|| AuthError::VerificationFailed("missing result array".into()))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let hex_str = item
+                .as_str()
+                .ok_or_else(|| AuthError::VerificationFailed("non-string felt".into()))?;
+            let felt = Felt::from_hex(hex_str)
+                .map_err(|e| AuthError::VerificationFailed(e.to_string()))?;
+            out.push(felt);
+        }
+        Ok(out)
+    }
+
+    /// Query ERC-20 / ERC-721 `balance_of(owner)` (falling back to Cairo-0 `balanceOf`).
+    /// Returns `(low, high)` of Starknet `u256`.
+    pub async fn erc20_balance_of(
+        &self,
+        contract: &[u8; 32],
+        owner: &[u8; 32],
+    ) -> Result<(u128, u128), AuthError> {
+        let owner_hex = format!("0x{}", hex::encode(owner));
+        let res = match self
+            .starknet_call(contract, Self::sn_selector("balance_of"), vec![owner_hex.clone()])
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                self.starknet_call(contract, Self::sn_selector("balanceOf"), vec![owner_hex])
+                    .await?
+            }
+        };
+        let low_bytes = res
+            .first()
+            .ok_or_else(|| AuthError::VerificationFailed("empty balanceOf result".into()))?
+            .to_bytes_be();
+        let low = u128::from_be_bytes(low_bytes[16..32].try_into().unwrap());
+        let high = res
+            .get(1)
+            .map(|f| u128::from_be_bytes(f.to_bytes_be()[16..32].try_into().unwrap()))
+            .unwrap_or(0);
+        Ok((low, high))
+    }
+
+    /// Query ERC-721 `owner_of(token_id)` (falling back to Cairo-0 `ownerOf`).
+    pub async fn erc721_owner_of(
+        &self,
+        contract: &[u8; 32],
+        token_id_low: u128,
+        token_id_high: u128,
+    ) -> Result<[u8; 32], AuthError> {
+        let calldata = vec![
+            format!("{:#x}", token_id_low),
+            format!("{:#x}", token_id_high),
+        ];
+        let res = match self
+            .starknet_call(contract, Self::sn_selector("owner_of"), calldata.clone())
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                self.starknet_call(contract, Self::sn_selector("ownerOf"), calldata)
+                    .await?
+            }
+        };
+        let owner = res
+            .first()
+            .ok_or_else(|| AuthError::VerificationFailed("empty ownerOf result".into()))?;
+        Ok(owner.to_bytes_be())
+    }
+
+    /// Evaluate a Phase 3 `GateRule` for a user's Starknet address and auth type.
+    pub async fn check_room_gate(
+        &self,
+        rule: &crate::rooms::GateRule,
+        user_starknet_addr: &[u8; 32],
+        auth_type: u8,
+    ) -> Result<bool, AuthError> {
+        use crate::rooms::GateRule;
+        match rule {
+            GateRule::Open => Ok(true),
+            GateRule::AdminOnly => Ok(false),
+            GateRule::Erc20MinBalance {
+                contract,
+                min_balance_low,
+                min_balance_high,
+            } => {
+                if auth_type != AUTH_TYPE_STARKNET {
+                    return Ok(false);
+                }
+                let (low, high) = self.erc20_balance_of(contract, user_starknet_addr).await?;
+                Ok((high, low) >= (*min_balance_high, *min_balance_low))
+            }
+            GateRule::Erc721Holder { contract, min_count } => {
+                if auth_type != AUTH_TYPE_STARKNET {
+                    return Ok(false);
+                }
+                let (low, high) = self.erc20_balance_of(contract, user_starknet_addr).await?;
+                Ok(high > 0 || low >= (*min_count as u128))
+            }
+            GateRule::Erc721TokenOwner {
+                contract,
+                token_id_low,
+                token_id_high,
+            } => {
+                if auth_type != AUTH_TYPE_STARKNET {
+                    return Ok(false);
+                }
+                let owner = self
+                    .erc721_owner_of(contract, *token_id_low, *token_id_high)
+                    .await?;
+                Ok(&owner == user_starknet_addr)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LocalRootVerifier (auth_type = 0x01) + CompositeVerifier
 // ---------------------------------------------------------------------------
@@ -346,6 +508,41 @@ impl IdentityVerifier for CompositeVerifier {
                 other
             ))),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relay Attestation (Phase 2)
+// ---------------------------------------------------------------------------
+
+/// Domain-separated signed attestation proving a relay node is an official or
+/// licensed MeduWire relay.
+#[derive(Debug, Clone)]
+pub struct RelayAttestation {
+    pub domain: String,
+    pub expires_at: u64,
+    pub signature: [u8; 64],
+}
+
+impl RelayAttestation {
+    pub fn payload(domain: &str, expires_at: u64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(24 + domain.len() + 8);
+        buf.extend_from_slice(b"meduwire-relay-attest-v1");
+        buf.extend_from_slice(domain.as_bytes());
+        buf.extend_from_slice(&expires_at.to_be_bytes());
+        buf
+    }
+
+    pub fn verify(&self, authority_pk: &[u8; 32], now_unix: u64) -> bool {
+        if now_unix >= self.expires_at {
+            return false;
+        }
+        let Ok(vk) = VerifyingKey::from_bytes(authority_pk) else {
+            return false;
+        };
+        let sig = Signature::from_bytes(&self.signature);
+        vk.verify(&Self::payload(&self.domain, self.expires_at), &sig)
+            .is_ok()
     }
 }
 
@@ -466,5 +663,52 @@ mod tests {
         sn_cert.auth_type = AUTH_TYPE_STARKNET;
         mock_sn.mock_sign_cert(&mut sn_cert);
         assert!(composite.verify_device_cert(&sn_cert, 1_500).await.is_ok());
+    }
+
+    #[test]
+    fn relay_attestation_verify_and_expiry() {
+        let authority_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let authority_pk = authority_sk.verifying_key().to_bytes();
+        let domain = "relay.meduwire.com";
+        let expires_at = 2_000_000_000u64;
+        let payload = RelayAttestation::payload(domain, expires_at);
+        let sig: Signature = authority_sk.sign(&payload);
+
+        let att = RelayAttestation {
+            domain: domain.to_string(),
+            expires_at,
+            signature: sig.to_bytes(),
+        };
+        assert!(att.verify(&authority_pk, 1_900_000_000));
+        assert!(!att.verify(&authority_pk, 2_000_000_000)); // expired
+
+        let mut tampered = att.clone();
+        tampered.domain = "evil.example.com".to_string();
+        assert!(!tampered.verify(&authority_pk, 1_900_000_000));
+    }
+
+    #[tokio::test]
+    async fn gatekeeper_rules_and_selector_check() {
+        use crate::rooms::GateRule;
+        let verifier = StarknetRpcVerifier::new(
+            crate::DEFAULT_STARKNET_RPC_URL,
+            std::time::Duration::from_secs(60),
+        );
+        // Well-known Starknet selector for `balanceOf`
+        let bal_of = format!("{:#x}", StarknetRpcVerifier::sn_selector("balanceOf"));
+        assert_eq!(bal_of, "0x2e4263afad30923c891518314c3c95dbe830a16874e8abc5777a9a20b54c76e");
+
+        assert!(verifier.check_room_gate(&GateRule::Open, &[0u8; 32], AUTH_TYPE_LOCAL).await.unwrap());
+        assert!(!verifier.check_room_gate(&GateRule::AdminOnly, &[0u8; 32], AUTH_TYPE_STARKNET).await.unwrap());
+        // Local 0x01 identity cannot satisfy on-chain ERC-20/721 gates
+        assert!(!verifier.check_room_gate(
+            &GateRule::Erc20MinBalance {
+                contract: [0x11; 32],
+                min_balance_low: 1,
+                min_balance_high: 0,
+            },
+            &[0u8; 32],
+            AUTH_TYPE_LOCAL,
+        ).await.unwrap());
     }
 }

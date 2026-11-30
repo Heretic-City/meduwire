@@ -2261,6 +2261,9 @@ dependencies = [
  "meduwire-crypto",
  "meduwire-protocol",
  "meduwire-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-tungstenite",
 ]
@@ -2320,6 +2323,8 @@ dependencies = [
  "meduwire-protocol",
  "rand 0.8.8",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-tungstenite",
  "url",
@@ -2340,16 +2345,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "meduwire-unity-ffi"
+name = "meduwire-wasm"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.2.17",
  "hex",
- "meduwire-cli",
+ "js-sys",
  "meduwire-crypto",
- "meduwire-storage",
+ "meduwire-protocol",
  "serde",
  "serde_json",
- "tokio",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

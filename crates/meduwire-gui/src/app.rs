@@ -1,6 +1,8 @@
 use std::sync::{mpsc, Arc};
 use eframe::egui;
-use meduwire_cli::{ClientEvent, MessengerClient};
+use meduwire_cli::{
+    check_for_updates, ClientEvent, MessengerClient, UpdateCheckResult, DEFAULT_MANIFEST_URL,
+};
 use meduwire_crypto::AUTH_TYPE_STARKNET;
 use meduwire_storage::Storage;
 use tokio::sync::Mutex as TokioMutex;
@@ -23,6 +25,21 @@ pub struct ContactEntry {
     pub starknet_address: String,
     pub is_starknet_verified: bool,
     pub unread_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Contacts,
+    Rooms,
+    Embedded,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomEntry {
+    pub room_id: [u8; 32],
+    pub name: String,
+    pub tier: String,
+    pub my_role: String,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +68,18 @@ enum UiEvent {
     ContactRemoved([u8; 32]),
     MessagesLoaded(Vec<MessageEntry>),
     BackupExported(String),
+    UpdateStatus(String),
+    RoomsLoaded(Vec<RoomEntry>),
+    RoomAdded(RoomEntry),
+    RoomRemoved([u8; 32]),
+    RoomMessagesLoaded(Vec<MessageEntry>),
+    InboundRoomMessage {
+        room_id: [u8; 32],
+        sender: [u8; 32],
+        plaintext: String,
+        timestamp: u64,
+    },
+    HostedRoomsLoaded(Vec<meduwire_crypto::RoomDirectoryEntry>),
     LoggedOut,
 }
 
@@ -88,6 +117,21 @@ enum BackendCmd {
         text: String,
     },
     DeleteMessage(i64),
+    CreateOrJoinRoom {
+        name: String,
+        tier: meduwire_crypto::RoomTier,
+        contract_hex: String,
+        existing_room_id_hex: String,
+        hosted: bool,
+    },
+    ListHostedRooms,
+    SelectRoom([u8; 32]),
+    SendRoomMessage {
+        room_id: [u8; 32],
+        text: String,
+    },
+    LeaveRoom([u8; 32]),
+    CheckUpdates,
     Reconnect(String),
 }
 
@@ -115,12 +159,15 @@ pub struct MeduWireApp {
     invite_copied: bool,
     contacts: Vec<ContactEntry>,
     selected_contact: Option<usize>,
+    rooms: Vec<RoomEntry>,
+    selected_room: Option<usize>,
     messages: Vec<MessageEntry>,
     compose_text: String,
     search_text: String,
     connection_status: ConnectionStatus,
     status_banner: Option<String>,
     burn_on_tap: bool,
+    font_scale: f32,
 
     // Modals
     show_add_contact_modal: bool,
@@ -131,6 +178,16 @@ pub struct MeduWireApp {
     settings_relay_input: String,
     backup_pass_input: String,
     backup_exported_text: Option<String>,
+    update_status_text: Option<String>,
+    show_room_modal: bool,
+    room_name_input: String,
+    room_id_input: String,
+    room_tier_idx: usize,
+    room_contract_input: String,
+    room_hosted_input: bool,
+    hosted_rooms: Vec<meduwire_crypto::RoomDirectoryEntry>,
+    sidebar_tab: SidebarTab,
+    last_embedded_refresh: Option<std::time::Instant>,
 }
 
 /// Format a UNIX timestamp (seconds) strictly in UTC (`YYYY-MM-DD HH:MM:SS UTC`).
@@ -167,11 +224,13 @@ async fn connect_and_pump(
     let invite_uri = client.export_invite_uri();
     let routing_id_hex = hex::encode(client.routing_id());
     let contacts = load_contacts_from_storage(&client.storage);
+    let rooms = load_rooms_from_storage(&client.storage);
     let _ = ui_tx.send(UiEvent::ClientReady {
         invite_uri,
         routing_id_hex,
         contacts,
     });
+    let _ = ui_tx.send(UiEvent::RoomsLoaded(rooms));
     let _ = ui_tx.send(UiEvent::Status(ConnectionStatus::Connecting));
     ctx.request_repaint();
 
@@ -262,19 +321,22 @@ impl MeduWireApp {
                     } => {
                         bg_handle.spawn(async move {
                             match Storage::open(DEFAULT_DB_PATH) {
-                                Ok(storage) => match MessengerClient::init_local(
-                                    storage,
-                                    &relay_url,
-                                    &display_name,
-                                ) {
-                                    Ok(client) => {
-                                        connect_and_pump(client, c_arc, u_tx, e_ctx).await;
+                                Ok(storage) => {
+                                    let _ = storage.reset_all();
+                                    match MessengerClient::init_local(
+                                        storage,
+                                        &relay_url,
+                                        &display_name,
+                                    ) {
+                                        Ok(client) => {
+                                            connect_and_pump(client, c_arc, u_tx, e_ctx).await;
+                                        }
+                                        Err(e) => {
+                                            let _ = u_tx.send(UiEvent::Error(e.to_string()));
+                                            e_ctx.request_repaint();
+                                        }
                                     }
-                                    Err(e) => {
-                                        let _ = u_tx.send(UiEvent::Error(e.to_string()));
-                                        e_ctx.request_repaint();
-                                    }
-                                },
+                                }
                                 Err(e) => {
                                     let _ = u_tx.send(UiEvent::Error(e.to_string()));
                                     e_ctx.request_repaint();
@@ -290,21 +352,24 @@ impl MeduWireApp {
                     } => {
                         bg_handle.spawn(async move {
                             match Storage::open(DEFAULT_DB_PATH) {
-                                Ok(storage) => match MessengerClient::init_starknet(
-                                    storage,
-                                    &relay_url,
-                                    &display_name,
-                                    &address_hex,
-                                    sig_hex.as_deref(),
-                                ) {
-                                    Ok(client) => {
-                                        connect_and_pump(client, c_arc, u_tx, e_ctx).await;
+                                Ok(storage) => {
+                                    let _ = storage.reset_all();
+                                    match MessengerClient::init_starknet(
+                                        storage,
+                                        &relay_url,
+                                        &display_name,
+                                        &address_hex,
+                                        sig_hex.as_deref(),
+                                    ) {
+                                        Ok(client) => {
+                                            connect_and_pump(client, c_arc, u_tx, e_ctx).await;
+                                        }
+                                        Err(e) => {
+                                            let _ = u_tx.send(UiEvent::Error(e.to_string()));
+                                            e_ctx.request_repaint();
+                                        }
                                     }
-                                    Err(e) => {
-                                        let _ = u_tx.send(UiEvent::Error(e.to_string()));
-                                        e_ctx.request_repaint();
-                                    }
-                                },
+                                }
                                 Err(e) => {
                                     let _ = u_tx.send(UiEvent::Error(e.to_string()));
                                     e_ctx.request_repaint();
@@ -320,6 +385,7 @@ impl MeduWireApp {
                         bg_handle.spawn(async move {
                             match Storage::open(DEFAULT_DB_PATH) {
                                 Ok(storage) => {
+                                    let _ = storage.reset_all();
                                     if let Err(e) =
                                         storage.import_identity_backup(&backup_blob, &passphrase)
                                     {
@@ -453,6 +519,165 @@ impl MeduWireApp {
                             }
                         });
                     }
+                    BackendCmd::CheckUpdates => {
+                        bg_handle.spawn(async move {
+                            let msg = match check_for_updates(
+                                env!("CARGO_PKG_VERSION"),
+                                DEFAULT_MANIFEST_URL,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(UpdateCheckResult::UpToDate(v)) => {
+                                    format!("Up to date (v{v})")
+                                }
+                                Ok(UpdateCheckResult::UpdateAvailable {
+                                    latest,
+                                    download_url,
+                                    ..
+                                }) => format!("Update v{latest} available: {download_url}"),
+                                Err(e) => format!("Update check: {e}"),
+                            };
+                            let _ = u_tx.send(UiEvent::UpdateStatus(msg));
+                            e_ctx.request_repaint();
+                        });
+                    }
+                    BackendCmd::CreateOrJoinRoom {
+                        name,
+                        tier,
+                        contract_hex,
+                        existing_room_id_hex,
+                        hosted,
+                    } => {
+                        let c_arc = Arc::clone(&client_arc);
+                        let u_tx = ui_tx.clone();
+                        let e_ctx = ctx.clone();
+                        bg_handle.spawn(async move {
+                            let existing_id = if existing_room_id_hex.trim().is_empty() {
+                                None
+                            } else if let Ok(bytes) = hex::decode(existing_room_id_hex.trim()) {
+                                <[u8; 32]>::try_from(bytes).ok()
+                            } else {
+                                None
+                            };
+                            let gate = if contract_hex.trim().is_empty() {
+                                if tier == meduwire_crypto::RoomTier::Admin {
+                                    meduwire_crypto::GateRule::AdminOnly
+                                } else {
+                                    meduwire_crypto::GateRule::Open
+                                }
+                            } else {
+                                let clean = contract_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+                                let padded = format!("{:0>64}", clean);
+                                let mut contract = [0u8; 32];
+                                if let Ok(bytes) = hex::decode(&padded) {
+                                    if bytes.len() == 32 {
+                                        contract.copy_from_slice(&bytes);
+                                    }
+                                }
+                                match tier {
+                                    meduwire_crypto::RoomTier::NftGated => meduwire_crypto::GateRule::Erc721Holder {
+                                        contract,
+                                        min_count: 1,
+                                    },
+                                    meduwire_crypto::RoomTier::Paid => meduwire_crypto::GateRule::Erc20MinBalance {
+                                        contract,
+                                        min_balance_low: 1,
+                                        min_balance_high: 0,
+                                    },
+                                    _ => meduwire_crypto::GateRule::Open,
+                                }
+                            };
+                            let mut guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_mut() {
+                                match client.create_or_join_room(&name, tier, gate, existing_id, hosted, None).await {
+                                    Ok(rid) => {
+                                        let _ = u_tx.send(UiEvent::RoomAdded(RoomEntry {
+                                            room_id: rid,
+                                            name: if name.trim().is_empty() {
+                                                format!("room-{}", &hex::encode(rid)[..8])
+                                            } else {
+                                                name.trim().to_string()
+                                            },
+                                            tier: tier.label().to_string(),
+                                            my_role: if existing_id.is_none() { "Admin".into() } else { "Member".into() },
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        let _ = u_tx.send(UiEvent::Error(format!("Room failed: {e}")));
+                                    }
+                                }
+                                e_ctx.request_repaint();
+                            }
+                        });
+                    }
+                    BackendCmd::ListHostedRooms => {
+                        let c_arc = Arc::clone(&client_arc);
+                        bg_handle.spawn(async move {
+                            let guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_ref() {
+                                let _ = client.list_hosted_rooms().await;
+                            }
+                        });
+                    }
+                    BackendCmd::SelectRoom(room_id) => {
+                        let c_arc = Arc::clone(&client_arc);
+                        let u_tx = ui_tx.clone();
+                        let e_ctx = ctx.clone();
+                        bg_handle.spawn(async move {
+                            let guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_ref() {
+                                if let Ok(rows) = client.storage.list_room_messages(&room_id, 100) {
+                                    let entries = rows
+                                        .into_iter()
+                                        .map(|r| MessageEntry {
+                                            id: Some(r.id),
+                                            sender_name: if r.direction == "sent" {
+                                                "You".to_string()
+                                            } else {
+                                                hex::encode(r.sender_routing_id)[..10].to_string()
+                                            },
+                                            text: r.plaintext,
+                                            is_outbound: r.direction == "sent",
+                                            timestamp_unix: r.timestamp,
+                                        })
+                                        .collect();
+                                    let _ = u_tx.send(UiEvent::RoomMessagesLoaded(entries));
+                                    e_ctx.request_repaint();
+                                }
+                            }
+                        });
+                    }
+                    BackendCmd::SendRoomMessage { room_id, text } => {
+                        let c_arc = Arc::clone(&client_arc);
+                        let u_tx = ui_tx.clone();
+                        let e_ctx = ctx.clone();
+                        bg_handle.spawn(async move {
+                            let mut guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_mut() {
+                                if let Err(e) = client.send_room_msg(&room_id, &text).await {
+                                    let _ = u_tx.send(UiEvent::Error(format!("Room send failed: {e}")));
+                                    e_ctx.request_repaint();
+                                }
+                            }
+                        });
+                    }
+                    BackendCmd::LeaveRoom(room_id) => {
+                        let c_arc = Arc::clone(&client_arc);
+                        let u_tx = ui_tx.clone();
+                        let e_ctx = ctx.clone();
+                        bg_handle.spawn(async move {
+                            let mut guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_mut() {
+                                if let Err(e) = client.leave_room(&room_id).await {
+                                    let _ = u_tx.send(UiEvent::Error(format!("Leave room failed: {e}")));
+                                } else {
+                                    let _ = u_tx.send(UiEvent::RoomRemoved(room_id));
+                                }
+                                e_ctx.request_repaint();
+                            }
+                        });
+                    }
                     BackendCmd::Reconnect(new_url) => {
                         bg_handle.spawn(async move {
                             let mut guard = c_arc.lock().await;
@@ -504,12 +729,15 @@ impl MeduWireApp {
             invite_copied: false,
             contacts: Vec::new(),
             selected_contact: None,
+            rooms: Vec::new(),
+            selected_room: None,
             messages: Vec::new(),
             compose_text: String::new(),
             search_text: String::new(),
             connection_status: ConnectionStatus::Disconnected,
             status_banner: None,
             burn_on_tap: false,
+            font_scale: 1.0,
             show_add_contact_modal: false,
             add_contact_input: String::new(),
             add_contact_alias: String::new(),
@@ -518,6 +746,16 @@ impl MeduWireApp {
             settings_relay_input: DEFAULT_RELAY_URL.to_string(),
             backup_pass_input: String::new(),
             backup_exported_text: None,
+            update_status_text: None,
+            show_room_modal: false,
+            room_name_input: String::new(),
+            room_id_input: String::new(),
+            room_tier_idx: 0,
+            room_contract_input: String::new(),
+            room_hosted_input: false,
+            hosted_rooms: Vec::new(),
+            sidebar_tab: SidebarTab::Contacts,
+            last_embedded_refresh: None,
         }
     }
 
@@ -593,10 +831,68 @@ impl MeduWireApp {
                 UiEvent::BackupExported(blob) => {
                     self.backup_exported_text = Some(blob);
                 }
+                UiEvent::UpdateStatus(msg) => {
+                    self.update_status_text = Some(msg);
+                }
+                UiEvent::RoomsLoaded(rooms) => {
+                    self.rooms = rooms;
+                }
+                UiEvent::RoomAdded(room) => {
+                    if let Some(pos) = self.rooms.iter().position(|r| r.room_id == room.room_id) {
+                        self.rooms[pos] = room;
+                        self.selected_room = Some(pos);
+                    } else {
+                        self.rooms.push(room);
+                        self.selected_room = Some(self.rooms.len() - 1);
+                    }
+                    self.selected_contact = None;
+                    let rid = self.rooms[self.selected_room.unwrap()].room_id;
+                    let _ = self.cmd_tx.send(BackendCmd::SelectRoom(rid));
+                    self.show_room_modal = false;
+                }
+                UiEvent::RoomRemoved(room_id) => {
+                    if let Some(idx) = self.rooms.iter().position(|r| r.room_id == room_id) {
+                        self.rooms.remove(idx);
+                        if self.selected_room == Some(idx) {
+                            self.selected_room = None;
+                            self.messages.clear();
+                        } else if let Some(sel) = self.selected_room {
+                            if sel > idx {
+                                self.selected_room = Some(sel - 1);
+                            }
+                        }
+                    }
+                }
+                UiEvent::RoomMessagesLoaded(msgs) => {
+                    self.messages = msgs;
+                }
+                UiEvent::InboundRoomMessage {
+                    room_id,
+                    sender,
+                    plaintext,
+                    timestamp,
+                } => {
+                    if let Some(sel) = self.selected_room {
+                        if self.rooms.get(sel).map(|r| r.room_id) == Some(room_id) {
+                            self.messages.push(MessageEntry {
+                                id: None,
+                                sender_name: hex::encode(sender)[..10].to_string(),
+                                text: plaintext,
+                                is_outbound: false,
+                                timestamp_unix: timestamp,
+                            });
+                        }
+                    }
+                }
+                UiEvent::HostedRoomsLoaded(list) => {
+                    self.hosted_rooms = list;
+                }
                 UiEvent::LoggedOut => {
                     self.onboarded = false;
                     self.selected_contact = None;
+                    self.selected_room = None;
                     self.contacts.clear();
+                    self.rooms.clear();
                     self.messages.clear();
                     self.invite_uri.clear();
                     self.routing_id_hex.clear();
@@ -803,104 +1099,255 @@ impl MeduWireApp {
                 }
                 ui.separator();
 
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search_text)
-                        .hint_text("Search contacts...")
-                        .desired_width(f32::INFINITY),
-                );
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Contacts, "Contacts");
+                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Rooms, "Rooms");
+                    if ui
+                        .selectable_label(self.sidebar_tab == SidebarTab::Embedded, "Embedded")
+                        .clicked()
+                    {
+                        self.sidebar_tab = SidebarTab::Embedded;
+                        self.last_embedded_refresh = Some(std::time::Instant::now());
+                        let _ = self.cmd_tx.send(BackendCmd::ListHostedRooms);
+                    }
+                });
                 ui.separator();
 
-                let mut newly_selected: Option<usize> = None;
-                let mut remove_rid: Option<[u8; 32]> = None;
+                match self.sidebar_tab {
+                    SidebarTab::Contacts => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search_text)
+                                .hint_text("Search contacts...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.separator();
 
-                egui::ScrollArea::vertical()
-                    .id_source("contact_scroll")
-                    .max_height(ui.available_height() - 48.0)
-                    .show(ui, |ui| {
-                        let search_lower = self.search_text.to_lowercase();
-                        for (idx, contact) in self.contacts.iter().enumerate() {
-                            if !search_lower.is_empty()
-                                && !contact.display_name.to_lowercase().contains(&search_lower)
-                            {
-                                continue;
-                            }
-                            let is_selected = self.selected_contact == Some(idx);
-                            let frame = if is_selected {
-                                egui::Frame::none()
-                                    .fill(ui.visuals().selection.bg_fill)
-                                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-                            } else {
-                                egui::Frame::none()
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-                            };
-                            frame.show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        let label = egui::Label::new(
-                                            egui::RichText::new(&contact.display_name).strong(),
-                                        )
-                                        .sense(egui::Sense::click());
-                                        if ui.add(label).clicked() {
-                                            newly_selected = Some(idx);
-                                        }
-                                        let badge = if contact.is_starknet_verified {
-                                            "Starknet Verified"
-                                        } else {
-                                            "Local Account"
-                                        };
-                                        ui.label(egui::RichText::new(badge).small().weak());
+                        let mut newly_selected: Option<usize> = None;
+                        let mut remove_rid: Option<[u8; 32]> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_source("contact_scroll")
+                            .max_height((ui.available_height() - 48.0).max(80.0))
+                            .show(ui, |ui| {
+                                let search_lower = self.search_text.to_lowercase();
+                                for (idx, contact) in self.contacts.iter().enumerate() {
+                                    if !search_lower.is_empty()
+                                        && !contact.display_name.to_lowercase().contains(&search_lower)
+                                    {
+                                        continue;
+                                    }
+                                    let is_selected = self.selected_contact == Some(idx);
+                                    let frame = if is_selected {
+                                        egui::Frame::none()
+                                            .fill(ui.visuals().selection.bg_fill)
+                                            .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                                    } else {
+                                        egui::Frame::none()
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                                    };
+                                    frame.show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                let label = egui::Label::new(
+                                                    egui::RichText::new(&contact.display_name).strong(),
+                                                )
+                                                .sense(egui::Sense::click());
+                                                if ui.add(label).clicked() {
+                                                    newly_selected = Some(idx);
+                                                }
+                                                let badge = if contact.is_starknet_verified {
+                                                    "Starknet Verified"
+                                                } else {
+                                                    "Local Account"
+                                                };
+                                                ui.label(egui::RichText::new(badge).small().weak());
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button(
+                                                            egui::RichText::new("x")
+                                                                .strong()
+                                                                .color(egui::Color32::from_rgb(220, 80, 80)),
+                                                        )
+                                                        .on_hover_text("Remove contact")
+                                                        .clicked()
+                                                    {
+                                                        remove_rid = Some(contact.routing_id);
+                                                    }
+                                                    if contact.unread_count > 0 {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{}",
+                                                                contact.unread_count
+                                                            ))
+                                                            .small()
+                                                            .color(egui::Color32::WHITE)
+                                                            .background_color(egui::Color32::from_rgb(
+                                                                220, 50, 50,
+                                                            )),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
                                     });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("✕")
-                                                .on_hover_text("Remove contact")
-                                                .clicked()
-                                            {
-                                                remove_rid = Some(contact.routing_id);
-                                            }
-                                            if contact.unread_count > 0 {
+                                }
+                            });
+
+                        if let Some(rid) = remove_rid {
+                            let _ = self.cmd_tx.send(BackendCmd::RemoveContact(rid));
+                        } else if let Some(idx) = newly_selected {
+                            self.selected_contact = Some(idx);
+                            self.selected_room = None;
+                            self.contacts[idx].unread_count = 0;
+                            self.messages.clear();
+                            let rid = self.contacts[idx].routing_id;
+                            let _ = self.cmd_tx.send(BackendCmd::SelectContact(rid));
+                        }
+                    }
+                    SidebarTab::Rooms => {
+                        let mut newly_selected_room: Option<usize> = None;
+                        let mut leave_room_id: Option<[u8; 32]> = None;
+                        egui::ScrollArea::vertical()
+                            .id_source("rooms_scroll")
+                            .max_height((ui.available_height() - 48.0).max(80.0))
+                            .show(ui, |ui| {
+                                for (idx, room) in self.rooms.iter().enumerate() {
+                                    let is_sel = self.selected_room == Some(idx);
+                                    let bg = if is_sel {
+                                        ui.visuals().selection.bg_fill
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    egui::Frame::none()
+                                        .fill(bg)
+                                        .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let lbl = egui::Label::new(
+                                                    egui::RichText::new(format!("# {} [{}]", room.name, room.tier)),
+                                                )
+                                                .sense(egui::Sense::click());
+                                                if ui.add(lbl).clicked() {
+                                                    newly_selected_room = Some(idx);
+                                                }
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if ui.small_button("x").on_hover_text("Leave room").clicked() {
+                                                        leave_room_id = Some(room.room_id);
+                                                    }
+                                                });
+                                            });
+                                        });
+                                }
+                            });
+                        if let Some(rid) = leave_room_id {
+                            let _ = self.cmd_tx.send(BackendCmd::LeaveRoom(rid));
+                        } else if let Some(idx) = newly_selected_room {
+                            self.selected_room = Some(idx);
+                            self.selected_contact = None;
+                            self.messages.clear();
+                            let rid = self.rooms[idx].room_id;
+                            let _ = self.cmd_tx.send(BackendCmd::SelectRoom(rid));
+                        }
+                    }
+                    SidebarTab::Embedded => {
+                        let should_refresh = self
+                            .last_embedded_refresh
+                            .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                            .unwrap_or(true);
+                        if should_refresh {
+                            self.last_embedded_refresh = Some(std::time::Instant::now());
+                            let _ = self.cmd_tx.send(BackendCmd::ListHostedRooms);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Live Embedded Sites").small().strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("↻").on_hover_text("Refresh live sites").clicked() {
+                                    self.last_embedded_refresh = Some(std::time::Instant::now());
+                                    let _ = self.cmd_tx.send(BackendCmd::ListHostedRooms);
+                                }
+                            });
+                        });
+                        let embedded: Vec<_> = self
+                            .hosted_rooms
+                            .iter()
+                            .filter(|e| e.embed_origin.is_some() && e.member_count > 0)
+                            .cloned()
+                            .collect();
+                        egui::ScrollArea::vertical()
+                            .id_source("embedded_sites_scroll")
+                            .max_height((ui.available_height() - 48.0).max(80.0))
+                            .show(ui, |ui| {
+                                if embedded.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No active site embeds right now.")
+                                            .small()
+                                            .weak(),
+                                    );
+                                } else {
+                                    for entry in embedded {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        entry.embed_origin.as_deref().unwrap_or("web"),
+                                                    )
+                                                    .strong(),
+                                                );
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "{}",
-                                                        contact.unread_count
+                                                        "#{} ({} online)",
+                                                        entry.name, entry.member_count
                                                     ))
                                                     .small()
-                                                    .color(egui::Color32::WHITE)
-                                                    .background_color(egui::Color32::from_rgb(
-                                                        220, 50, 50,
-                                                    )),
+                                                    .weak(),
                                                 );
-                                            }
-                                        },
-                                    );
-                                });
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Join").clicked() {
+                                                        let _ = self.cmd_tx.send(
+                                                            BackendCmd::CreateOrJoinRoom {
+                                                                name: entry.name.clone(),
+                                                                tier: entry.tier,
+                                                                contract_hex: String::new(),
+                                                                existing_room_id_hex: hex::encode(
+                                                                    entry.room_id,
+                                                                ),
+                                                                hosted: entry.hosted,
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.separator();
+                                    }
+                                }
                             });
-                        }
-                    });
-
-                if let Some(rid) = remove_rid {
-                    let _ = self.cmd_tx.send(BackendCmd::RemoveContact(rid));
-                } else if let Some(idx) = newly_selected {
-                    self.selected_contact = Some(idx);
-                    self.contacts[idx].unread_count = 0;
-                    self.messages.clear();
-                    let rid = self.contacts[idx].routing_id;
-                    let _ = self.cmd_tx.send(BackendCmd::SelectContact(rid));
+                    }
                 }
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("＋ Add Contact").clicked() {
+                    if ui.button("＋ Contact").clicked() {
                         self.show_add_contact_modal = true;
                         self.add_contact_input.clear();
                         self.add_contact_alias.clear();
                         self.add_contact_error = None;
                     }
+                    if ui.button("＋ Room").clicked() {
+                        self.show_room_modal = true;
+                        self.room_name_input.clear();
+                        self.room_id_input.clear();
+                        self.room_contract_input.clear();
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("⚙ Settings").clicked() {
+                        if ui.button("⚙").on_hover_text("Settings").clicked() {
                             self.settings_relay_input = self.relay_url.clone();
                             self.backup_exported_text = None;
                             self.show_settings_modal = true;
@@ -921,6 +1368,110 @@ impl MeduWireApp {
                     );
                 });
                 ui.separator();
+            }
+
+            if let Some(r_idx) = self.selected_room {
+                if let Some(room) = self.rooms.get(r_idx).cloned() {
+                    let room_id_hex = hex::encode(room.room_id);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(format!("# {}", room.name)).heading().strong());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {} · Sender Keys E2EE · {}",
+                                    room.tier,
+                                    room.my_role,
+                                    &room_id_hex[..12]
+                                ))
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Copy Room ID").clicked() {
+                                ui.output_mut(|o| o.copied_text = room_id_hex.clone());
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    let avail_h = (ui.available_height() - 48.0).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .id_source("room_messages_scroll")
+                        .max_height(avail_h)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for msg in &self.messages {
+                                let align = if msg.is_outbound {
+                                    egui::Align::Max
+                                } else {
+                                    egui::Align::Min
+                                };
+                                ui.with_layout(egui::Layout::top_down(align), |ui| {
+                                    let bg = if msg.is_outbound {
+                                        egui::Color32::from_rgb(42, 82, 132)
+                                    } else {
+                                        egui::Color32::from_rgb(45, 48, 54)
+                                    };
+                                    egui::Frame::none()
+                                        .fill(bg)
+                                        .rounding(8.0)
+                                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&msg.sender_name)
+                                                    .small()
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(175, 200, 235)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&msg.text)
+                                                    .color(egui::Color32::WHITE),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format_utc_timestamp(msg.timestamp_unix))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(185, 195, 210)),
+                                            );
+                                        });
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.compose_text)
+                                .hint_text("Message room (Sender Keys E2EE)...")
+                                .desired_width(ui.available_width() - 72.0),
+                        );
+                        let send_clicked = ui.button("Send").clicked();
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (send_clicked || enter_pressed) && !self.compose_text.trim().is_empty() {
+                            let text = self.compose_text.trim().to_string();
+                            self.compose_text.clear();
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            self.messages.push(MessageEntry {
+                                id: None,
+                                sender_name: "You".to_string(),
+                                text: text.clone(),
+                                is_outbound: true,
+                                timestamp_unix: now,
+                            });
+                            let _ = self.cmd_tx.send(BackendCmd::SendRoomMessage {
+                                room_id: room.room_id,
+                                text,
+                            });
+                            resp.request_focus();
+                        }
+                    });
+                    return;
+                }
             }
 
             match self.selected_contact {
@@ -1130,14 +1681,49 @@ impl MeduWireApp {
                         );
                     }
                     ui.add_space(6.0);
-                    if ui.button("Save Relay & Reconnect").clicked() {
-                        let new_url = self.settings_relay_input.trim().to_string();
-                        if !new_url.is_empty() {
-                            self.relay_url = new_url.clone();
-                            let _ = self.cmd_tx.send(BackendCmd::Reconnect(new_url));
+                    let relay_badge = if self.relay_url == DEFAULT_RELAY_URL {
+                        "Verified Official Relay (relay.meduwire.com)"
+                    } else {
+                        "Custom / Self-Hosted Relay"
+                    };
+                    ui.label(egui::RichText::new(relay_badge).small().weak());
+                    ui.horizontal(|ui| {
+                        if ui.button("Save Relay & Reconnect").clicked() {
+                            let new_url = self.settings_relay_input.trim().to_string();
+                            if !new_url.is_empty() {
+                                self.relay_url = new_url.clone();
+                                let _ = self.cmd_tx.send(BackendCmd::Reconnect(new_url));
+                            }
+                            self.show_settings_modal = false;
                         }
-                        self.show_settings_modal = false;
+                        if ui.button("Check for Updates").clicked() {
+                            self.update_status_text = Some("Checking...".to_string());
+                            let _ = self.cmd_tx.send(BackendCmd::CheckUpdates);
+                        }
+                    });
+                    if let Some(status) = &self.update_status_text {
+                        ui.label(egui::RichText::new(status).small());
                     }
+
+                    ui.separator();
+                    ui.label(egui::RichText::new("Text Size (Ctrl + / - / 0 / Scroll)").strong());
+                    ui.horizontal(|ui| {
+                        let mut large_mode = self.font_scale >= 1.25;
+                        if ui.checkbox(&mut large_mode, "Large Text").changed() {
+                            self.font_scale = if large_mode { 1.3 } else { 1.0 };
+                        }
+                        if ui.small_button("-").clicked() {
+                            self.font_scale = (self.font_scale - 0.1).clamp(0.8, 1.8);
+                        }
+                        ui.label(format!("{:.0}%", self.font_scale * 100.0));
+                        if ui.small_button("+").clicked() {
+                            self.font_scale = (self.font_scale + 0.1).clamp(0.8, 1.8);
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            self.font_scale = 1.0;
+                        }
+                    });
+                    ui.add(egui::Slider::new(&mut self.font_scale, 0.8..=1.8).step_by(0.05));
 
                     ui.separator();
                     ui.label(egui::RichText::new("Encrypted Identity Backup").strong());
@@ -1173,6 +1759,111 @@ impl MeduWireApp {
                     });
                 });
         }
+
+        if self.show_room_modal {
+            let mut open = true;
+            egui::Window::new("Create or Join Gated Room")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label("Room Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.room_name_input)
+                            .hint_text("e.g. Founders Lounge")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("Existing Room ID Hex (leave blank to create new):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.room_id_input)
+                            .hint_text("64-char hex room ID...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label("Permission Tier:");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.room_tier_idx, 0, "Free");
+                        ui.selectable_value(&mut self.room_tier_idx, 1, "Paid (ERC-20)");
+                        ui.selectable_value(&mut self.room_tier_idx, 2, "NFT Gated");
+                        ui.selectable_value(&mut self.room_tier_idx, 3, "Admin Only");
+                    });
+                    if self.room_tier_idx == 1 || self.room_tier_idx == 2 {
+                        ui.add_space(4.0);
+                        ui.label("Starknet Mainnet Contract (0x...):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.room_contract_input)
+                                .hint_text("0x049d36570d4e46f48e99674bd3fcc84644ddd6b96f7c741b1562b82f9e004dc7")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.room_hosted_input,
+                        "Pin as Hosted Channel (stays open when empty & listed publicly)",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Create / Join").clicked() {
+                            let tier = match self.room_tier_idx {
+                                1 => meduwire_crypto::RoomTier::Paid,
+                                2 => meduwire_crypto::RoomTier::NftGated,
+                                3 => meduwire_crypto::RoomTier::Admin,
+                                _ => meduwire_crypto::RoomTier::Free,
+                            };
+                            let _ = self.cmd_tx.send(BackendCmd::CreateOrJoinRoom {
+                                name: self.room_name_input.clone(),
+                                tier,
+                                contract_hex: self.room_contract_input.clone(),
+                                existing_room_id_hex: self.room_id_input.clone(),
+                                hosted: self.room_hosted_input,
+                            });
+                        }
+                        if ui.button("Browse Hosted").clicked() {
+                            let _ = self.cmd_tx.send(BackendCmd::ListHostedRooms);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_room_modal = false;
+                        }
+                    });
+                    if !self.hosted_rooms.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Hosted Channels on Relay").small().strong());
+                        let hosted_copy = self.hosted_rooms.clone();
+                        egui::ScrollArea::vertical()
+                            .id_source("hosted_rooms_scroll")
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                for entry in hosted_copy {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "#{} [{}] ({} online)",
+                                            entry.name,
+                                            entry.tier.label(),
+                                            entry.member_count
+                                        ));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("Join").clicked() {
+                                                let _ = self.cmd_tx.send(BackendCmd::CreateOrJoinRoom {
+                                                    name: entry.name.clone(),
+                                                    tier: entry.tier,
+                                                    contract_hex: String::new(),
+                                                    existing_room_id_hex: hex::encode(entry.room_id),
+                                                    hosted: true,
+                                                });
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    }
+                });
+            if !open {
+                self.show_room_modal = false;
+            }
+        }
     }
 }
 
@@ -1180,6 +1871,26 @@ impl eframe::App for MeduWireApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_ui_events();
         let _ = &self.rt;
+
+        // Quality-of-life text zoom gestures: Ctrl + / Ctrl - / Ctrl 0 / Ctrl + MouseWheel
+        ctx.input(|i| {
+            if i.modifiers.ctrl {
+                if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    self.font_scale = (self.font_scale + 0.1).clamp(0.8, 1.8);
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    self.font_scale = (self.font_scale - 0.1).clamp(0.8, 1.8);
+                }
+                if i.key_pressed(egui::Key::Num0) {
+                    self.font_scale = 1.0;
+                }
+                if i.raw_scroll_delta.y.abs() > 0.1 {
+                    let step = if i.raw_scroll_delta.y > 0.0 { 0.05 } else { -0.05 };
+                    self.font_scale = (self.font_scale + step).clamp(0.8, 1.8);
+                }
+            }
+        });
+        ctx.set_zoom_factor(self.font_scale);
 
         if !self.onboarded {
             self.render_onboarding(ctx);
@@ -1245,6 +1956,20 @@ fn load_contacts_from_storage(storage: &Storage) -> Vec<ContactEntry> {
         .collect()
 }
 
+fn load_rooms_from_storage(storage: &Storage) -> Vec<RoomEntry> {
+    storage
+        .list_rooms()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| RoomEntry {
+            room_id: r.room_id,
+            name: r.name,
+            tier: r.tier,
+            my_role: r.my_role,
+        })
+        .collect()
+}
+
 async fn forward_client_events(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<ClientEvent>,
     ui_tx: mpsc::Sender<UiEvent>,
@@ -1270,6 +1995,23 @@ async fn forward_client_events(
                     plaintext,
                     timestamp,
                 });
+            }
+            ClientEvent::RoomMessageReceived {
+                room_id,
+                sender,
+                plaintext,
+                timestamp,
+                ..
+            } => {
+                let _ = ui_tx.send(UiEvent::InboundRoomMessage {
+                    room_id,
+                    sender,
+                    plaintext,
+                    timestamp,
+                });
+            }
+            ClientEvent::HostedRoomsListed(list) => {
+                let _ = ui_tx.send(UiEvent::HostedRoomsLoaded(list));
             }
             _ => {}
         }

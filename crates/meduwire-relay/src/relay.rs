@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,11 +8,16 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 
-use meduwire_crypto::{DeviceCert, DeviceKeyPair, IdentityVerifier};
+use meduwire_crypto::{
+    derive_room_id, DeviceCert, DeviceKeyPair, GateRule, IdentityVerifier, RoomDirectoryEntry,
+    RoomMetadata, RoomRole, RoomTier, StarknetRpcVerifier, DEFAULT_STARKNET_RPC_URL,
+};
 use meduwire_protocol::{
-    Frame, MSG_AUTH_RESPONSE, MSG_CERT_EXCHANGE,
-    MSG_DELIVERY_ACK, MSG_DIRECT_MSG, MSG_REVOKE_BELOW,
+    Frame, MSG_AUTH_RESPONSE, MSG_CERT_EXCHANGE, MSG_DELIVERY_ACK, MSG_DIRECT_MSG,
+    MSG_REVOKE_BELOW, MSG_ROOM_ADMIN, MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST, MSG_ROOM_LEAVE,
+    MSG_ROOM_LIST, MSG_ROOM_MSG,
 };
 
 /// Configuration for the relay server
@@ -25,6 +30,7 @@ pub struct RelayConfig {
     pub max_queue_per_peer: usize,
     pub max_total_queue_bytes: usize,
     pub queue_db_path: Option<String>,
+    pub hosted_channels: Vec<String>,
 }
 
 impl Default for RelayConfig {
@@ -37,6 +43,7 @@ impl Default for RelayConfig {
             max_queue_per_peer: 500,
             max_total_queue_bytes: 268435456,
             queue_db_path: None,
+            hosted_channels: Vec::new(),
         }
     }
 }
@@ -62,8 +69,41 @@ impl RelayConfig {
                 cfg.queue_db_path = Some(v);
             }
         }
+        cfg.hosted_channels = match std::env::var("MEDUWIRE_HOSTED_CHANNELS") {
+            Ok(v) => v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Err(_) => vec!["town-square".to_string(), "heretic-city".to_string()],
+        };
         cfg
     }
+}
+
+/// Server-side state for an encrypted room (zero plaintext access).
+#[derive(Debug, Clone)]
+pub struct RelayRoomState {
+    pub metadata: RoomMetadata,
+    pub members: HashSet<[u8; 32]>,
+    pub roles: HashMap<[u8; 32], RoomRole>,
+    pub banned: HashSet<[u8; 32]>,
+}
+
+/// JSON payload for `MSG_ROOM_ADMIN` control frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RoomAdminCommand {
+    CreateOrUpdate {
+        metadata: RoomMetadata,
+    },
+    SetRole {
+        target_routing_id: [u8; 32],
+        role: RoomRole,
+    },
+    Ban {
+        target_routing_id: [u8; 32],
+    },
 }
 
 /// The store-and-forward relay server
@@ -84,6 +124,12 @@ pub struct RelayServer {
     total_queue_bytes: Arc<AtomicUsize>,
     /// Optional disk-backed SQLite store for opaque offline frames
     queue_db: Option<Arc<std::sync::Mutex<rusqlite::Connection>>>,
+    /// Phase 3 room registry & membership state
+    rooms: Arc<RwLock<HashMap<[u8; 32], RelayRoomState>>>,
+    /// Starknet RPC gatekeeper for ERC-20 / ERC-721 room checks
+    gatekeeper: Arc<StarknetRpcVerifier>,
+    /// Optional admin address allowed to pin `hosted: true` channels (from `MEDUWIRE_HOSTED_ADMIN_ADDR`)
+    hosted_admin_addr: Option<[u8; 32]>,
 }
 
 fn init_queue_db(
@@ -92,9 +138,10 @@ fn init_queue_db(
     Option<Arc<std::sync::Mutex<rusqlite::Connection>>>,
     HashMap<[u8; 32], Vec<Frame>>,
     usize,
+    HashMap<[u8; 32], RelayRoomState>,
 ) {
     let Some(db_path) = path else {
-        return (None, HashMap::new(), 0);
+        return (None, HashMap::new(), 0, HashMap::new());
     };
     if let Some(parent) = std::path::Path::new(db_path).parent() {
         if !parent.as_os_str().is_empty() {
@@ -102,7 +149,7 @@ fn init_queue_db(
         }
     }
     let Ok(conn) = rusqlite::Connection::open(db_path) else {
-        return (None, HashMap::new(), 0);
+        return (None, HashMap::new(), 0, HashMap::new());
     };
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.execute_batch(
@@ -115,6 +162,12 @@ fn init_queue_db(
             frame_bytes BLOB NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_offline_recipient ON offline_frames(recipient_routing_id);
+        CREATE TABLE IF NOT EXISTS hosted_rooms (
+            room_id BLOB PRIMARY KEY,
+            metadata_json TEXT NOT NULL,
+            roles_json TEXT NOT NULL,
+            banned_json TEXT NOT NULL
+        );
         "#,
     );
 
@@ -139,13 +192,103 @@ fn init_queue_db(
         }
     }
 
-    (Some(Arc::new(std::sync::Mutex::new(conn))), map, total_bytes)
+    let mut hosted_map: HashMap<[u8; 32], RelayRoomState> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT room_id, metadata_json, roles_json, banned_json FROM hosted_rooms",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (rid_vec, meta_json, roles_json, banned_json) in rows.flatten() {
+                if rid_vec.len() == 32 {
+                    if let Ok(metadata) = serde_json::from_str::<RoomMetadata>(&meta_json) {
+                        let roles = serde_json::from_str(&roles_json).unwrap_or_default();
+                        let banned = serde_json::from_str(&banned_json).unwrap_or_default();
+                        let mut rid = [0u8; 32];
+                        rid.copy_from_slice(&rid_vec);
+                        hosted_map.insert(
+                            rid,
+                            RelayRoomState {
+                                metadata,
+                                members: HashSet::new(),
+                                roles,
+                                banned,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        Some(Arc::new(std::sync::Mutex::new(conn))),
+        map,
+        total_bytes,
+        hosted_map,
+    )
+}
+
+fn parse_hosted_admin_addr() -> Option<[u8; 32]> {
+    let raw = std::env::var("MEDUWIRE_HOSTED_ADMIN_ADDR").ok()?;
+    let clean = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    if clean.is_empty() {
+        return None;
+    }
+    let padded = format!("{:0>64}", clean);
+    let mut out = [0u8; 32];
+    let mut idx = 0;
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&padded[idx..idx + 2], 16).ok()?;
+        idx += 2;
+    }
+    Some(out)
 }
 
 impl RelayServer {
+    fn default_gatekeeper() -> Arc<StarknetRpcVerifier> {
+        let rpc = std::env::var("MEDUWIRE_STARKNET_RPC_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_STARKNET_RPC_URL.to_string());
+        Arc::new(StarknetRpcVerifier::new(
+            rpc,
+            std::time::Duration::from_secs(120),
+        ))
+    }
+
+    fn seed_hosted_channels(
+        rooms: &mut HashMap<[u8; 32], RelayRoomState>,
+        names: &[String],
+    ) {
+        for name in names {
+            let room_id = derive_room_id(&[0u8; 32], name);
+            rooms.entry(room_id).or_insert_with(|| RelayRoomState {
+                metadata: RoomMetadata {
+                    room_id,
+                    name: name.clone(),
+                    creator_addr: [0u8; 32],
+                    tier: RoomTier::Free,
+                    gate_rule: GateRule::Open,
+                    hosted: true,
+                    embed_origin: None,
+                },
+                members: HashSet::new(),
+                roles: HashMap::new(),
+                banned: HashSet::new(),
+            });
+        }
+    }
+
     pub fn new(config: RelayConfig) -> Self {
-        let (queue_db, initial_queue, initial_bytes) =
+        let (queue_db, initial_queue, initial_bytes, mut initial_rooms) =
             init_queue_db(config.queue_db_path.as_deref());
+        Self::seed_hosted_channels(&mut initial_rooms, &config.hosted_channels);
         Self {
             config,
             bound_addr: Arc::new(RwLock::new(None)),
@@ -156,12 +299,16 @@ impl RelayServer {
             verifier: None,
             total_queue_bytes: Arc::new(AtomicUsize::new(initial_bytes)),
             queue_db,
+            rooms: Arc::new(RwLock::new(initial_rooms)),
+            gatekeeper: Self::default_gatekeeper(),
+            hosted_admin_addr: parse_hosted_admin_addr(),
         }
     }
 
     pub fn new_with_verifier(config: RelayConfig, verifier: Arc<dyn IdentityVerifier>) -> Self {
-        let (queue_db, initial_queue, initial_bytes) =
+        let (queue_db, initial_queue, initial_bytes, mut initial_rooms) =
             init_queue_db(config.queue_db_path.as_deref());
+        Self::seed_hosted_channels(&mut initial_rooms, &config.hosted_channels);
         Self {
             config,
             bound_addr: Arc::new(RwLock::new(None)),
@@ -172,6 +319,60 @@ impl RelayServer {
             verifier: Some(verifier),
             total_queue_bytes: Arc::new(AtomicUsize::new(initial_bytes)),
             queue_db,
+            rooms: Arc::new(RwLock::new(initial_rooms)),
+            gatekeeper: Self::default_gatekeeper(),
+            hosted_admin_addr: parse_hosted_admin_addr(),
+        }
+    }
+
+    pub async fn room_count(&self) -> usize {
+        self.rooms.read().await.len()
+    }
+
+    fn persist_hosted_room(&self, room_id: &[u8; 32], state: &RelayRoomState) {
+        if !state.metadata.hosted {
+            return;
+        }
+        if let Some(db) = &self.queue_db {
+            if let Ok(conn) = db.lock() {
+                if let (Ok(m), Ok(r), Ok(b)) = (
+                    serde_json::to_string(&state.metadata),
+                    serde_json::to_string(&state.roles),
+                    serde_json::to_string(&state.banned),
+                ) {
+                    let _ = conn.execute(
+                        r#"
+                        INSERT INTO hosted_rooms (room_id, metadata_json, roles_json, banned_json)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(room_id) DO UPDATE SET
+                            metadata_json = excluded.metadata_json,
+                            roles_json = excluded.roles_json,
+                            banned_json = excluded.banned_json
+                        "#,
+                        rusqlite::params![&room_id[..], m, r, b],
+                    );
+                }
+            }
+        }
+    }
+
+    async fn cleanup_member_from_rooms(&self, routing_id: &[u8; 32], only_room: Option<[u8; 32]>) {
+        let mut rooms = self.rooms.write().await;
+        if let Some(rid) = only_room {
+            let should_remove = if let Some(room) = rooms.get_mut(&rid) {
+                room.members.remove(routing_id);
+                room.members.is_empty() && !room.metadata.hosted
+            } else {
+                false
+            };
+            if should_remove {
+                rooms.remove(&rid);
+            }
+        } else {
+            rooms.retain(|_, room| {
+                room.members.remove(routing_id);
+                !(room.members.is_empty() && !room.metadata.hosted)
+            });
         }
     }
 
@@ -549,12 +750,223 @@ impl RelayServer {
                         }
                     }
                 }
+                MSG_ROOM_ADMIN => {
+                    let room_id = frame.recipient_routing_id;
+                    let Ok(cmd) = serde_json::from_slice::<RoomAdminCommand>(&frame.ciphertext) else {
+                        continue;
+                    };
+                    let mut rooms = self.rooms.write().await;
+                    match cmd {
+                        RoomAdminCommand::CreateOrUpdate { mut metadata } => {
+                            if metadata.room_id != room_id {
+                                continue;
+                            }
+                            if metadata.hosted {
+                                if let Some(admin_addr) = self.hosted_admin_addr {
+                                    if cert.starknet_address != admin_addr {
+                                        metadata.hosted = false;
+                                    }
+                                }
+                            }
+                            if let Some(existing) = rooms.get_mut(&room_id) {
+                                if existing.roles.get(&routing_id) == Some(&RoomRole::Admin) {
+                                    existing.metadata = metadata;
+                                    self.persist_hosted_room(&room_id, existing);
+                                }
+                            } else {
+                                let mut members = HashSet::new();
+                                members.insert(routing_id);
+                                let mut roles = HashMap::new();
+                                roles.insert(routing_id, RoomRole::Admin);
+                                let state = RelayRoomState {
+                                    metadata,
+                                    members,
+                                    roles,
+                                    banned: HashSet::new(),
+                                };
+                                self.persist_hosted_room(&room_id, &state);
+                                rooms.insert(room_id, state);
+                            }
+                        }
+                        RoomAdminCommand::SetRole {
+                            target_routing_id,
+                            role,
+                        } => {
+                            if let Some(room) = rooms.get_mut(&room_id) {
+                                if room.roles.get(&routing_id) == Some(&RoomRole::Admin) {
+                                    room.roles.insert(target_routing_id, role);
+                                }
+                            }
+                        }
+                        RoomAdminCommand::Ban { target_routing_id } => {
+                            if let Some(room) = rooms.get_mut(&room_id) {
+                                let actor = room.roles.get(&routing_id).copied();
+                                if matches!(actor, Some(RoomRole::Admin) | Some(RoomRole::Moderator))
+                                {
+                                    room.members.remove(&target_routing_id);
+                                    room.roles.remove(&target_routing_id);
+                                    room.banned.insert(target_routing_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                MSG_ROOM_JOIN => {
+                    let room_id = frame.recipient_routing_id;
+                    let gate_to_check: Option<GateRule> = {
+                        let rooms = self.rooms.read().await;
+                        if let Some(room) = rooms.get(&room_id) {
+                            if room.banned.contains(&routing_id) {
+                                continue;
+                            }
+                            if room.roles.get(&routing_id) == Some(&RoomRole::Admin) {
+                                None
+                            } else {
+                                Some(room.metadata.gate_rule.clone())
+                            }
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(rule) = gate_to_check {
+                        match rule {
+                            GateRule::Open => {}
+                            GateRule::AdminOnly => {
+                                let rooms = self.rooms.read().await;
+                                let allowed = rooms
+                                    .get(&room_id)
+                                    .map(|r| r.roles.contains_key(&routing_id))
+                                    .unwrap_or(false);
+                                if !allowed {
+                                    continue;
+                                }
+                            }
+                            other => {
+                                let ok = self
+                                    .gatekeeper
+                                    .check_room_gate(&other, &cert.starknet_address, cert.auth_type)
+                                    .await
+                                    .unwrap_or(false);
+                                if !ok {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    let member_list: Vec<[u8; 32]> = {
+                        let mut rooms = self.rooms.write().await;
+                        let room = rooms.entry(room_id).or_insert_with(|| {
+                            let meta = serde_json::from_slice::<RoomMetadata>(&frame.ciphertext)
+                                .unwrap_or(RoomMetadata {
+                                    room_id,
+                                    name: format!("room-{:02x}{:02x}{:02x}", room_id[0], room_id[1], room_id[2]),
+                                    creator_addr: cert.starknet_address,
+                                    tier: meduwire_crypto::RoomTier::Free,
+                                    gate_rule: GateRule::Open,
+                                    hosted: false,
+                                    embed_origin: None,
+                                });
+                            let mut roles = HashMap::new();
+                            roles.insert(routing_id, RoomRole::Admin);
+                            RelayRoomState {
+                                metadata: meta,
+                                members: HashSet::new(),
+                                roles,
+                                banned: HashSet::new(),
+                            }
+                        });
+                        room.members.insert(routing_id);
+                        room.roles.entry(routing_id).or_insert(RoomRole::Member);
+                        room.members.iter().copied().collect()
+                    };
+
+                    let conns = self.connections.read().await;
+                    let join_notice = Frame::new_room_join(routing_id, room_id, Vec::new()).to_bytes();
+                    for member_id in &member_list {
+                        if *member_id != routing_id {
+                            if let Some(peer_tx) = conns.get(member_id) {
+                                let _ = peer_tx.send(join_notice.clone());
+                            }
+                        }
+                    }
+                    if let Ok(roster_json) = serde_json::to_vec(&member_list) {
+                        let roster_frame = Frame::new_room_join(room_id, routing_id, roster_json);
+                        let _ = tx.send(roster_frame.to_bytes());
+                    }
+                }
+                MSG_ROOM_LEAVE => {
+                    let room_id = frame.recipient_routing_id;
+                    self.cleanup_member_from_rooms(&routing_id, Some(room_id)).await;
+                }
+                MSG_ROOM_LIST => {
+                    let rooms = self.rooms.read().await;
+                    let directory: Vec<RoomDirectoryEntry> = rooms
+                        .values()
+                        .filter(|r| {
+                            (r.metadata.hosted && r.metadata.tier != RoomTier::Admin)
+                                || (r.metadata.embed_origin.is_some() && !r.members.is_empty())
+                        })
+                        .map(|r| RoomDirectoryEntry {
+                            room_id: r.metadata.room_id,
+                            name: r.metadata.name.clone(),
+                            tier: r.metadata.tier,
+                            member_count: r.members.len(),
+                            hosted: r.metadata.hosted,
+                            embed_origin: r.metadata.embed_origin.clone(),
+                        })
+                        .collect();
+                    if let Ok(json_bytes) = serde_json::to_vec(&directory) {
+                        let resp = Frame::new_room_list([0u8; 32], routing_id, json_bytes);
+                        let _ = tx.send(resp.to_bytes());
+                    }
+                }
+                MSG_ROOM_MSG => {
+                    let room_id = frame.recipient_routing_id;
+                    let recipients: Vec<[u8; 32]> = {
+                        let rooms = self.rooms.read().await;
+                        let Some(room) = rooms.get(&room_id) else {
+                            continue;
+                        };
+                        if !room.members.contains(&routing_id) || room.banned.contains(&routing_id) {
+                            continue;
+                        }
+                        room.members
+                            .iter()
+                            .copied()
+                            .filter(|id| *id != routing_id)
+                            .collect()
+                    };
+                    let bytes = frame.to_bytes();
+                    let conns = self.connections.read().await;
+                    for peer_id in recipients {
+                        if let Some(peer_tx) = conns.get(&peer_id) {
+                            let _ = peer_tx.send(bytes.clone());
+                        }
+                    }
+                }
+                MSG_ROOM_KEY_DIST => {
+                    let recipient = frame.recipient_routing_id;
+                    let conns = self.connections.read().await;
+                    if let Some(recipient_tx) = conns.get(&recipient) {
+                        let _ = recipient_tx.send(frame.to_bytes());
+                    } else {
+                        drop(conns);
+                        let mut q = self.offline_queue.lock().await;
+                        let queue = q.entry(recipient).or_insert_with(Vec::new);
+                        if queue.len() < self.config.max_queue_per_peer {
+                            queue.push(frame);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
 
-        // Clean up connection
+        // Clean up connection and any ephemeral rooms this user was in
         self.connections.write().await.remove(&routing_id);
+        self.cleanup_member_from_rooms(&routing_id, None).await;
         sink_task.abort();
 
         Ok(())

@@ -12,6 +12,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut starknet_addr: Option<String> = None;
     let mut starknet_sig: Option<String> = None;
     let mut export_challenge = false;
+    let mut sign_manifest_path: Option<String> = None;
+    let mut sign_manifest_out: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -43,12 +45,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "export-snip12-challenge" | "--export-snip12-challenge" => {
                 export_challenge = true;
             }
+            "sign-manifest" | "--sign-manifest" => {
+                if let Some(val) = args.next() {
+                    sign_manifest_path = Some(val);
+                }
+            }
+            "--out" => {
+                if let Some(val) = args.next() {
+                    sign_manifest_out = Some(val);
+                }
+            }
             "-h" | "--help" => {
-                println!("Usage: meduwire [--db <path>] [--relay <ws_url>] [--name <alias>] [--starknet <0xaddr> [--sig <hex>]] [export-snip12-challenge]");
+                println!("Usage: meduwire [--db <path>] [--relay <ws_url>] [--name <alias>] [--starknet <0xaddr> [--sig <hex>]] [export-snip12-challenge | sign-manifest <manifest.json> [--out <path>]]");
                 return Ok(());
             }
             _ => {}
         }
+    }
+
+    if let Some(manifest_path) = sign_manifest_path {
+        let key_hex = std::env::var("MEDUWIRE_RELEASE_SIGNING_KEY_HEX")
+            .map_err(|_| "MEDUWIRE_RELEASE_SIGNING_KEY_HEX env var is required")?;
+        let key_bytes = hex::decode(key_hex.trim())
+            .map_err(|e| format!("Invalid MEDUWIRE_RELEASE_SIGNING_KEY_HEX: {e}"))?;
+        let seed: [u8; 32] = key_bytes
+            .try_into()
+            .map_err(|_| "MEDUWIRE_RELEASE_SIGNING_KEY_HEX must be 32 bytes (64 hex chars)")?;
+        let raw = std::fs::read_to_string(&manifest_path)?;
+        let mut manifest: meduwire_cli::ReleaseManifest = serde_json::from_str(&raw)?;
+        manifest.sign(&seed)?;
+        let out_path = sign_manifest_out.unwrap_or(manifest_path);
+        std::fs::write(&out_path, serde_json::to_string_pretty(&manifest)?)?;
+        println!("Signed release manifest written to {}", out_path);
+        return Ok(());
     }
 
     println!("============================================================");
@@ -189,6 +218,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     }
                     ClientEvent::PeerCertImported(contact) => {
                         println!("\n[+] Contact saved: {}", contact.display_name);
+                        print!("> ");
+                        let _ = io::stdout().flush();
+                    }
+                    ClientEvent::RoomJoined { room_id, members } => {
+                        println!(
+                            "\n[+] Room {} roster updated ({} member(s))",
+                            &hex::encode(room_id)[..12],
+                            members.len()
+                        );
+                        print!("> ");
+                        let _ = io::stdout().flush();
+                    }
+                    ClientEvent::RoomMessageReceived { room_id, sender, plaintext, counter, timestamp } => {
+                        let sender_hex = hex::encode(sender);
+                        let ts_tag = if show_utc {
+                            format!(" [{}]", format_utc_timestamp(timestamp))
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "\n[<-- ROOM {} | {} (ctr {}){}]: {}",
+                            &hex::encode(room_id)[..8],
+                            &sender_hex[..12],
+                            counter,
+                            ts_tag,
+                            plaintext
+                        );
+                        print!("> ");
+                        let _ = io::stdout().flush();
+                    }
+                    ClientEvent::HostedRoomsListed(entries) => {
+                        let hosted: Vec<_> = entries.iter().filter(|e| e.hosted).collect();
+                        let embedded: Vec<_> = entries
+                            .iter()
+                            .filter(|e| e.embed_origin.is_some() && e.member_count > 0)
+                            .collect();
+                        println!("\n--- Relay-Hosted Channels ({}) ---", hosted.len());
+                        for e in hosted {
+                            println!(
+                                "  [{}] #{} ({} online) — id: {}",
+                                e.tier.label(),
+                                e.name,
+                                e.member_count,
+                                hex::encode(e.room_id)
+                            );
+                        }
+                        println!("--- Live Embedded Sites ({}) ---", embedded.len());
+                        for e in embedded {
+                            println!(
+                                "  [{}] #{} ({} online) — id: {}",
+                                e.embed_origin.as_deref().unwrap_or("web"),
+                                e.name,
+                                e.member_count,
+                                hex::encode(e.room_id)
+                            );
+                        }
                         print!("> ");
                         let _ = io::stdout().flush();
                     }
@@ -338,6 +423,112 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 } else if line == "/utc" || line == "/toggle utc" {
                     show_utc = !show_utc;
                     println!("[*] UTC timestamps: {}", if show_utc { "ON" } else { "OFF" });
+                } else if line == "/update" {
+                    println!("[*] Checking {} for signed updates...", meduwire_cli::DEFAULT_MANIFEST_URL);
+                    match meduwire_cli::check_for_updates(
+                        env!("CARGO_PKG_VERSION"),
+                        meduwire_cli::DEFAULT_MANIFEST_URL,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(meduwire_cli::UpdateCheckResult::UpToDate(v)) => {
+                            println!("[+] MeduWire CLI v{} is up to date.", v);
+                        }
+                        Ok(meduwire_cli::UpdateCheckResult::UpdateAvailable {
+                            current,
+                            latest,
+                            download_url,
+                            verified,
+                        }) => {
+                            println!(
+                                "[!] Update available: v{} -> v{} (verified={})\n    Download: {}",
+                                current, latest, verified, download_url
+                            );
+                        }
+                        Err(e) => println!("[-] Update check failed: {}", e),
+                    }
+                } else if line == "/rooms" {
+                    match client.storage.list_rooms() {
+                        Ok(rooms) if rooms.is_empty() => println!("[*] No rooms joined yet. Use /room create <name> [free|paid|nft_gated] [hosted] or /rooms discover"),
+                        Ok(rooms) => {
+                            for r in rooms {
+                                println!("  [{}] {} (role: {}, id: {})", r.tier, r.name, r.my_role, hex::encode(r.room_id));
+                            }
+                        }
+                        Err(e) => println!("[-] Failed to list rooms: {}", e),
+                    }
+                } else if line == "/rooms discover" || line == "/rooms embedded" || line == "/embedded" {
+                    if let Err(e) = client.list_hosted_rooms().await {
+                        println!("[-] Failed to query rooms: {}", e);
+                    }
+                } else if line.starts_with("/room ") {
+                    let parts: Vec<&str> = line[6..].splitn(4, ' ').collect();
+                    match parts.first().copied() {
+                        Some("create") if parts.len() >= 2 => {
+                            let room_name = parts[1];
+                            let tier = match parts.get(2).copied().unwrap_or("free") {
+                                "paid" => meduwire_crypto::RoomTier::Paid,
+                                "nft_gated" | "nft" => meduwire_crypto::RoomTier::NftGated,
+                                "admin" => meduwire_crypto::RoomTier::Admin,
+                                _ => meduwire_crypto::RoomTier::Free,
+                            };
+                            let hosted = parts.get(3).copied() == Some("hosted")
+                                || parts.get(2).copied() == Some("hosted");
+                            let embed_origin = parts
+                                .iter()
+                                .find_map(|p| p.strip_prefix("embed:").map(|s| s.to_string()));
+                            let gate = if tier == meduwire_crypto::RoomTier::Admin {
+                                meduwire_crypto::GateRule::AdminOnly
+                            } else {
+                                meduwire_crypto::GateRule::Open
+                            };
+                            match client.create_or_join_room(room_name, tier, gate, None, hosted, embed_origin).await {
+                                Ok(rid) => println!("[+] Room '{}' created (hosted={})! ID: {}", room_name, hosted, hex::encode(rid)),
+                                Err(e) => println!("[-] Room create failed: {}", e),
+                            }
+                        }
+                        Some("join") if parts.len() >= 2 => {
+                            if let Ok(bytes) = hex::decode(parts[1].trim()) {
+                                if let Ok(rid) = <[u8; 32]>::try_from(bytes) {
+                                    let rname = parts.get(2).copied().unwrap_or(&parts[1][..8.min(parts[1].len())]);
+                                    match client.create_or_join_room(rname, meduwire_crypto::RoomTier::Free, meduwire_crypto::GateRule::Open, Some(rid), false, None).await {
+                                        Ok(_) => println!("[+] Joined room {}", hex::encode(rid)),
+                                        Err(e) => println!("[-] Room join failed: {}", e),
+                                    }
+                                } else {
+                                    println!("[-] Room ID must be 64 hex chars");
+                                }
+                            } else {
+                                println!("[-] Invalid hex room ID");
+                            }
+                        }
+                        Some("send") if parts.len() == 3 => {
+                            if let Ok(bytes) = hex::decode(parts[1].trim()) {
+                                if let Ok(rid) = <[u8; 32]>::try_from(bytes) {
+                                    match client.send_room_msg(&rid, parts[2]).await {
+                                        Ok(ctr) => println!("[--> ROOM] Sent (ctr {})", ctr),
+                                        Err(e) => println!("[-] Room send failed: {}", e),
+                                    }
+                                } else {
+                                    println!("[-] Room ID must be 64 hex chars");
+                                }
+                            } else {
+                                println!("[-] Invalid hex room ID");
+                            }
+                        }
+                        Some("leave") if parts.len() >= 2 => {
+                            if let Ok(bytes) = hex::decode(parts[1].trim()) {
+                                if let Ok(rid) = <[u8; 32]>::try_from(bytes) {
+                                    match client.leave_room(&rid).await {
+                                        Ok(()) => println!("[+] Left room"),
+                                        Err(e) => println!("[-] Room leave failed: {}", e),
+                                    }
+                                }
+                            }
+                        }
+                        _ => println!("Usage: /room <create <name> [free|paid|nft_gated] | join <id_hex> [name] | send <id_hex> <msg> | leave <id_hex>>"),
+                    }
                 } else if line.starts_with("/toggle ") {
                     println!("Usage: /toggle <burn|utc>");
                 } else {

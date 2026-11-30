@@ -22,24 +22,24 @@
 ---
 
 ## Phase 2 — Signed Auto-Patcher & Zero-Log Hardening
-- [ ] **Signed Desktop/CLI Auto-Updater:** Serve `manifest.json` + binaries from `https://meduwire.com/releases/` via Caddy; verify Ed25519 release signatures before swapping binaries. *(Desktop/CLI only; mobile updates go through App Store / Play Store.)*
-- [ ] **Zero-IP-Log Caddy Config:** Remove `access.log` on `relay.meduwire.com` so client IPs are not persisted to disk.
-- [ ] **Automated CI/CD Deploy:** Wire `docker compose pull && docker compose up -d` (or Watchtower) to `.github/workflows/relay-release.yml` for ~15-second deploys.
-- [ ] **Relay Attestation & Verified Relay Registry:** Relays present a signed Heretic City attestation (or paid/staked Starknet relay license) during `MSG_AUTH_CHALLENGE` so clients display `✓ Verified Relay` vs `⚠ Unverified / Self-Hosted` and commercial/studio relay operators can license official status.
+- [x] **Signed Desktop/CLI Auto-Updater Core:** `ReleaseManifest` + Ed25519 signature verification (`meduwire_cli::updater`) + `/update` in CLI, `sign-manifest` CI helper, and **Check for Updates** in GUI (serving `manifest.json` from `https://meduwire.com/releases/` / GitHub Releases). *(Desktop/CLI only; mobile updates go through App Store / Play Store.)*
+- [x] **Zero-IP-Log Caddy Config:** Set `output discard` on `relay.meduwire.com` in `Caddyfile` so client IPs are not persisted to disk.
+- [x] **Automated CI/CD Deploy & Signing Hooks:** Wired `test` gate (`cargo test --workspace`), GHCR image build + Watchtower auto-updates on `meduwire-relay-vm`, Azure Artifact Signing + Apple Developer notarization hooks, and signed `manifest.json` generation in `client-release.yml`.
+- [x] **Relay Attestation Core:** Added `RelayAttestation` Ed25519 verification in `meduwire-crypto` and Official vs. Custom Relay indicator in GUI Settings.
 
 ---
 
 ## Phase 3 — Gated Rooms, Roles & Starknet Token/NFT Verification
-- [ ] **Room Protocol (`Sender Keys`):** Scalable encrypted multi-user rooms (avoiding $O(N)$ pairwise re-encryption).
-- [ ] **Permission Tiers:** `free`, `paid`, `nft_gated`, `admin`.
-- [ ] **On-Chain Gatekeeper:** Extend `StarknetRpcVerifier` with ERC-20 `balanceOf` and ERC-721 `ownerOf`/`balanceOf` checks against configured Starknet Mainnet contracts.
+- [x] **Room Protocol (`Sender Keys`):** Scalable encrypted multi-user rooms (`meduwire_crypto::rooms::SenderKeyState`, `MSG_ROOM_*` wire frames, `meduwire-relay` room fan-out, and SQLite persistence in `meduwire-storage`).
+- [x] **Permission Tiers & Roles:** `free`, `paid`, `nft_gated`, `admin` tiers + `Admin`/`Moderator`/`Member` roles wired into relay, CLI (`/rooms`, `/room`), and GUI sidebar/modal.
+- [x] **On-Chain Gatekeeper:** Extended `StarknetRpcVerifier` with `erc20_balance_of`, `erc721_owner_of`, and `check_room_gate` against configured Starknet Mainnet contracts.
 
 ---
 
 ## Phase 4 — Unity 6 Cross-Platform (Android + WebGL + Terminal GUITEXT UI)
-- [ ] **Android Native Plugin:** Cross-compile `meduwire-unity-ffi` (`aarch64-linux-android`, `armv7-linux-androideabi`) via `cargo-ndk` into `Assets/Plugins/Android/`.
-- [ ] **WebGL WASM Adapter (`meduwire-wasm`):** Compile `meduwire-crypto` + `meduwire-protocol` to `wasm32-unknown-unknown` using browser `WebSocket` + `IndexedDB` + `.jslib` behind `#if UNITY_WEBGL` in `MeduWireClient.cs`.
-- [ ] **Unity UI Prefabs & Build Pipeline:** Terminal-style `GUITEXT`/TMP CLI prefab + full GUI prefab, auto-copied by a unified build script.
+- [x] **Android Native Plugin:** Wired `cargo-ndk` (`arm64-v8a`, `armeabi-v7a`) into `private/meduwire-unity/build_unity_plugins.ps1` targeting `Assets/Plugins/Android/libs/`.
+- [x] **WebGL WASM Adapter (`meduwire-wasm`):** Created `crates/meduwire-wasm` (`WasmMeduWireClient` + `WasmClientCore` using `meduwire-crypto`, `meduwire-protocol`, and browser `WebSocket`) + `MeduWireWebGL.jslib` & `#if UNITY_WEBGL` P/Invoke in `MeduWireClient.cs`.
+- [x] **Unity UI Prefabs & Build Pipeline:** Added `MeduWireTerminalUI.cs`, `MeduWireLobbyUI.cs` (Contacts / Rooms / Live Embedded Sites), and unified `build_unity_plugins.ps1` staging script.
 
 ---
 

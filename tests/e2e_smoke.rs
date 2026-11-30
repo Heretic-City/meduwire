@@ -314,3 +314,177 @@ async fn test_cross_mode_0x01_local_and_0x02_starknet() {
     let _ = relay_shutdown_tx.send(());
     relay_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_e2e_room_sender_keys() {
+    use meduwire_crypto::{GateRule, LocalMockVerifier, RoomTier};
+
+    let verifier = Arc::new(LocalMockVerifier::new([0x33; 32]));
+    let relay = Arc::new(RelayServer::new_with_verifier(
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            ..RelayConfig::default()
+        },
+        verifier,
+    ));
+    let (relay_shutdown_tx, relay_shutdown_rx) = tokio::sync::oneshot::channel();
+    let relay_clone = Arc::clone(&relay);
+    let relay_handle = tokio::spawn(async move {
+        let _ = relay_clone.run_until(relay_shutdown_rx).await;
+    });
+
+    let mut relay_addr = None;
+    for _ in 0..50 {
+        if let Some(addr) = relay.bound_addr().await {
+            relay_addr = Some(addr);
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let relay_url = format!("ws://{}", relay_addr.unwrap());
+
+    let mut alice = MessengerClient::init(
+        Storage::open_in_memory().unwrap(),
+        &relay_url,
+        "AliceRoom",
+        [0x33; 32],
+    )
+    .unwrap();
+    let mut bob = MessengerClient::init(
+        Storage::open_in_memory().unwrap(),
+        &relay_url,
+        "BobRoom",
+        [0x33; 32],
+    )
+    .unwrap();
+
+    alice.connect().await.unwrap();
+    bob.connect().await.unwrap();
+    let mut alice_events = alice.event_rx.take().unwrap();
+    let mut bob_events = bob.event_rx.take().unwrap();
+
+    let room_id = alice
+        .create_or_join_room("alpha-guild", RoomTier::Free, GateRule::Open, None, false, None)
+        .await
+        .unwrap();
+    // Wait for Alice's own RoomJoined roster
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), alice_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let ClientEvent::RoomJoined { room_id: r, .. } = ev {
+            assert_eq!(r, room_id);
+            break;
+        }
+    }
+
+    bob.create_or_join_room("alpha-guild", RoomTier::Free, GateRule::Open, Some(room_id), false, None)
+        .await
+        .unwrap();
+
+    // Wait for Alice to process Bob's join_notice (which sends SenderKeyDistribution to Bob)
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), alice_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let ClientEvent::RoomJoined { room_id: r, .. } = ev {
+            assert_eq!(r, room_id);
+            break;
+        }
+    }
+    // Wait for Bob to receive RoomJoined + SenderKeyDistribution from Alice
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bob_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let ClientEvent::RoomJoined { room_id: r, .. } = ev {
+            assert_eq!(r, room_id);
+            break;
+        }
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        bob.storage
+            .load_sender_key(&room_id, &alice.routing_id())
+            .unwrap()
+            .is_some(),
+        "Bob missing Alice sender key"
+    );
+
+    alice.send_room_msg(&room_id, "Welcome to Alpha Guild (Sender Keys E2EE)!").await.unwrap();
+
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bob_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let ClientEvent::RoomMessageReceived { room_id: r, sender, plaintext, .. } = ev {
+            assert_eq!(r, room_id);
+            assert_eq!(sender, alice.routing_id());
+            assert_eq!(plaintext, "Welcome to Alpha Guild (Sender Keys E2EE)!");
+            break;
+        }
+    }
+
+    // Ephemeral room closes when everyone leaves
+    alice.leave_room(&room_id).await.unwrap();
+    bob.leave_room(&room_id).await.unwrap();
+    for _ in 0..50 {
+        if relay.room_count().await == 0 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(relay.room_count().await, 0, "Ephemeral room should auto-close when empty");
+
+    // Hosted channel stays open when empty & is discoverable via MSG_ROOM_LIST
+    let hosted_id = alice
+        .create_or_join_room("heretic-town-square", RoomTier::Free, GateRule::Open, None, true, None)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(40)).await;
+    alice.disconnect();
+    sleep(Duration::from_millis(40)).await;
+    assert_eq!(relay.room_count().await, 1, "Hosted channel must remain open when empty");
+
+    // Live embedded site room appears only while a user is inside it
+    let embed_id = bob
+        .create_or_join_room(
+            "site-chat",
+            RoomTier::Free,
+            GateRule::Open,
+            None,
+            false,
+            Some("https://hereticcity.com".to_string()),
+        )
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(40)).await;
+
+    bob.list_hosted_rooms().await.unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), bob_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let ClientEvent::HostedRoomsListed(entries) = ev {
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().any(|e| e.room_id == hosted_id && e.hosted));
+            assert!(entries.iter().any(|e| e.room_id == embed_id
+                && e.embed_origin.as_deref() == Some("https://hereticcity.com")
+                && e.member_count == 1));
+            break;
+        }
+    }
+
+    bob.leave_room(&embed_id).await.unwrap();
+    sleep(Duration::from_millis(40)).await;
+    assert_eq!(relay.room_count().await, 1, "Embedded site room closes when visitor leaves");
+
+    bob.disconnect();
+    let _ = relay_shutdown_tx.send(());
+    relay_handle.await.unwrap();
+}

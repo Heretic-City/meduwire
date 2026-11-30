@@ -58,6 +58,51 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p meduwire-gui -p meduwire-cli
 
+      - name: Sign Windows binaries (Azure Trusted Signing)
+        if: runner.os == 'Windows' && env.AZURE_CLIENT_ID != '' && env.AZURE_SIGNING_ACCOUNT != ''
+        uses: azure/artifact-signing-action@v2
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT || 'https://eus.codesigning.azure.net/' }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE || 'meduwire-prod' }}
+          files-folder: target/${{ matrix.target }}/release
+          files-folder-filter: meduwire-gui.exe,meduwire.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign & Notarize macOS binaries
+        if: runner.os == 'macOS' && env.APPLE_SIGNING_CERT_P12 != ''
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/meduwire-signing.keychain-db"
+          KEYCHAIN_PASS="meduwire-ci-temp"
+          echo "$APPLE_SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
+            "target/${{ matrix.target }}/release/meduwire-gui" \
+            "target/${{ matrix.target }}/release/meduwire"
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            ditto -c -k --keepParent "target/${{ matrix.target }}/release/meduwire-gui" "$RUNNER_TEMP/notarize.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+              --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          fi
+
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -92,6 +137,36 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate & sign release manifest.json
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          MEDUWIRE_RELEASE_SIGNING_KEY_HEX: ${{ secrets.MEDUWIRE_RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          PUBLISHED_AT=$(date +%s)
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          sha_of() { sha256sum "artifacts/$1" | awk '{print $1}'; }
+          WIN_SHA=$(sha_of meduwire-windows-x64.zip)
+          LIN_SHA=$(sha_of meduwire-linux-x64.tar.gz)
+          MAC_ARM_SHA=$(sha_of meduwire-macos-arm64.tar.gz)
+          MAC_X64_SHA=$(sha_of meduwire-macos-x64.tar.gz)
+          cat > artifacts/manifest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "published_at": ${PUBLISHED_AT},
+            "windows_x64": { "url": "${BASE_URL}/meduwire-windows-x64.zip", "sha256": "${WIN_SHA}" },
+            "linux_x64": { "url": "${BASE_URL}/meduwire-linux-x64.tar.gz", "sha256": "${LIN_SHA}" },
+            "macos_arm64": { "url": "${BASE_URL}/meduwire-macos-arm64.tar.gz", "sha256": "${MAC_ARM_SHA}" },
+            "macos_x64": { "url": "${BASE_URL}/meduwire-macos-x64.tar.gz", "sha256": "${MAC_X64_SHA}" },
+            "signature_hex": ""
+          }
+          EOF
+          if [ -n "$MEDUWIRE_RELEASE_SIGNING_KEY_HEX" ]; then
+            mkdir -p /tmp/meduwire-bin
+            tar -xzf artifacts/meduwire-linux-x64.tar.gz -C /tmp/meduwire-bin ./meduwire
+            /tmp/meduwire-bin/meduwire sign-manifest artifacts/manifest.json
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

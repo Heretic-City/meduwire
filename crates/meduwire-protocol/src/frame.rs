@@ -27,6 +27,18 @@ pub const MSG_DIRECT_MSG: u8 = 0x04;
 pub const MSG_DELIVERY_ACK: u8 = 0x05;
 /// Frame type: revoke all nonces below a threshold.
 pub const MSG_REVOKE_BELOW: u8 = 0x06;
+/// Frame type: join or register a gated room (`recipient_routing_id` = `room_id`).
+pub const MSG_ROOM_JOIN: u8 = 0x07;
+/// Frame type: leave a room (`recipient_routing_id` = `room_id`).
+pub const MSG_ROOM_LEAVE: u8 = 0x08;
+/// Frame type: encrypted room broadcast via Sender Keys (`recipient_routing_id` = `room_id`).
+pub const MSG_ROOM_MSG: u8 = 0x09;
+/// Frame type: pairwise-encrypted Sender Key distribution (`recipient_routing_id` = peer routing_id).
+pub const MSG_ROOM_KEY_DIST: u8 = 0x0A;
+/// Frame type: room admin/gatekeeper control frame (`recipient_routing_id` = `room_id`).
+pub const MSG_ROOM_ADMIN: u8 = 0x0B;
+/// Frame type: query or return public/hosted room directory (`Vec<RoomDirectoryEntry>`).
+pub const MSG_ROOM_LIST: u8 = 0x0C;
 
 /// Current wire-format version.
 pub const FRAME_VERSION: u8 = 0x01;
@@ -111,6 +123,12 @@ fn is_valid_msg_type(t: u8) -> bool {
             | MSG_DIRECT_MSG
             | MSG_DELIVERY_ACK
             | MSG_REVOKE_BELOW
+            | MSG_ROOM_JOIN
+            | MSG_ROOM_LEAVE
+            | MSG_ROOM_MSG
+            | MSG_ROOM_KEY_DIST
+            | MSG_ROOM_ADMIN
+            | MSG_ROOM_LIST
     )
 }
 
@@ -279,6 +297,108 @@ impl Frame {
             counter: 0,
             nonce: [0u8; 24],
             ciphertext: cert_data,
+        }
+    }
+
+    /// Build a `MSG_ROOM_JOIN` frame (`recipient_routing_id` = `room_id`).
+    pub fn new_room_join(
+        sender_routing_id: [u8; 32],
+        room_id: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Self {
+        Frame {
+            version: FRAME_VERSION,
+            msg_type: MSG_ROOM_JOIN,
+            sender_routing_id,
+            recipient_routing_id: room_id,
+            counter: 0,
+            nonce: [0u8; 24],
+            ciphertext: payload,
+        }
+    }
+
+    /// Build a `MSG_ROOM_LEAVE` frame (`recipient_routing_id` = `room_id`).
+    pub fn new_room_leave(sender_routing_id: [u8; 32], room_id: [u8; 32]) -> Self {
+        Frame {
+            version: FRAME_VERSION,
+            msg_type: MSG_ROOM_LEAVE,
+            sender_routing_id,
+            recipient_routing_id: room_id,
+            counter: 0,
+            nonce: [0u8; 24],
+            ciphertext: Vec::new(),
+        }
+    }
+
+    /// Build a `MSG_ROOM_MSG` frame (`recipient_routing_id` = `room_id`).
+    pub fn new_room_msg(
+        sender_routing_id: [u8; 32],
+        room_id: [u8; 32],
+        counter: u64,
+        nonce: [u8; 24],
+        ciphertext: Vec<u8>,
+    ) -> Self {
+        Frame {
+            version: FRAME_VERSION,
+            msg_type: MSG_ROOM_MSG,
+            sender_routing_id,
+            recipient_routing_id: room_id,
+            counter,
+            nonce,
+            ciphertext,
+        }
+    }
+
+    /// Build a `MSG_ROOM_KEY_DIST` frame (pairwise-encrypted Sender Key distribution).
+    pub fn new_room_key_dist(
+        sender_routing_id: [u8; 32],
+        recipient_routing_id: [u8; 32],
+        counter: u64,
+        nonce: [u8; 24],
+        ciphertext: Vec<u8>,
+    ) -> Self {
+        Frame {
+            version: FRAME_VERSION,
+            msg_type: MSG_ROOM_KEY_DIST,
+            sender_routing_id,
+            recipient_routing_id,
+            counter,
+            nonce,
+            ciphertext,
+        }
+    }
+
+    /// Build a `MSG_ROOM_ADMIN` frame (`recipient_routing_id` = `room_id`).
+    pub fn new_room_admin(
+        sender_routing_id: [u8; 32],
+        room_id: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Self {
+        Frame {
+            version: FRAME_VERSION,
+            msg_type: MSG_ROOM_ADMIN,
+            sender_routing_id,
+            recipient_routing_id: room_id,
+            counter: 0,
+            nonce: [0u8; 24],
+            ciphertext: payload,
+        }
+    }
+
+    /// Build a `MSG_ROOM_LIST` frame (request when empty, directory JSON on response).
+    pub fn new_room_list(
+        sender_routing_id: [u8; 32],
+        recipient_routing_id: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Self {
+        Frame {
+            version: FRAME_VERSION,
+            msg_type: MSG_ROOM_LIST,
+            sender_routing_id,
+            recipient_routing_id,
+            counter: 0,
+            nonce: [0u8; 24],
+            ciphertext: payload,
         }
     }
 }

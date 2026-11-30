@@ -7,14 +7,16 @@ use tokio_tungstenite::tungstenite::Message;
 use futures_util::{SinkExt, StreamExt};
 
 use meduwire_crypto::{
-    build_aad, compute_snip12_message_hash, derive_local_address, open, seal, sign_local_cert,
-    ChainRatchet, DeviceCert, DeviceKeyPair, LocalMockVerifier, SessionSetup, AUTH_TYPE_LOCAL,
-    AUTH_TYPE_STARKNET, SN_MAIN,
+    build_aad, compute_snip12_message_hash, derive_local_address, derive_room_id, open, seal,
+    sign_local_cert, ChainRatchet, DeviceCert, DeviceKeyPair, GateRule, LocalMockVerifier,
+    RoomDirectoryEntry, RoomMetadata, RoomRole, RoomTier, SenderKeyDistribution, SenderKeyState,
+    SessionSetup, AUTH_TYPE_LOCAL, AUTH_TYPE_STARKNET, SN_MAIN,
 };
 use meduwire_protocol::{
     Frame, FRAME_VERSION, MSG_AUTH_CHALLENGE, MSG_DELIVERY_ACK, MSG_DIRECT_MSG, MSG_REVOKE_BELOW,
+    MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST, MSG_ROOM_LIST, MSG_ROOM_MSG,
 };
-use meduwire_storage::{ContactRow, Storage};
+use meduwire_storage::{ContactRow, RoomRow, Storage};
 
 const PQ_HANDSHAKE_MAGIC: &[u8; 4] = b"MWPQ";
 
@@ -37,6 +39,18 @@ pub enum ClientEvent {
         min_nonce: u64,
     },
     PeerCertImported(ContactRow),
+    RoomJoined {
+        room_id: [u8; 32],
+        members: Vec<[u8; 32]>,
+    },
+    RoomMessageReceived {
+        room_id: [u8; 32],
+        sender: [u8; 32],
+        plaintext: String,
+        counter: u64,
+        timestamp: u64,
+    },
+    HostedRoomsListed(Vec<RoomDirectoryEntry>),
 }
 
 pub struct MessengerClient {
@@ -518,6 +532,106 @@ impl MessengerClient {
                                     min_nonce,
                                 });
                             }
+                            MSG_ROOM_JOIN => {
+                                let my_rid = our_routing_id;
+                                if !frame.ciphertext.is_empty() {
+                                    let room_id = frame.sender_routing_id;
+                                    if let Ok(members) = serde_json::from_slice::<Vec<[u8; 32]>>(&frame.ciphertext) {
+                                        if let Ok(Some((key_id, chain_key, counter))) = storage.load_sender_key(&room_id, &my_rid) {
+                                            let dist = SenderKeyDistribution {
+                                                room_id,
+                                                sender_routing_id: my_rid,
+                                                key_id,
+                                                chain_key,
+                                                counter,
+                                            };
+                                            if let Ok(dist_bytes) = serde_json::to_vec(&dist) {
+                                                for m in &members {
+                                                    if *m != my_rid {
+                                                        let f = Frame::new_room_key_dist(my_rid, *m, 0, [0u8; 24], dist_bytes.clone());
+                                                        let _ = outgoing_tx.send(f.to_bytes());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let _ = event_tx.send(ClientEvent::RoomJoined { room_id, members });
+                                    }
+                                } else {
+                                    let room_id = frame.recipient_routing_id;
+                                    let peer = frame.sender_routing_id;
+                                    if peer != my_rid {
+                                        if let Ok(Some((key_id, chain_key, counter))) = storage.load_sender_key(&room_id, &my_rid) {
+                                            let dist = SenderKeyDistribution {
+                                                room_id,
+                                                sender_routing_id: my_rid,
+                                                key_id,
+                                                chain_key,
+                                                counter,
+                                            };
+                                            if let Ok(dist_bytes) = serde_json::to_vec(&dist) {
+                                                let f = Frame::new_room_key_dist(my_rid, peer, 0, [0u8; 24], dist_bytes);
+                                                let _ = outgoing_tx.send(f.to_bytes());
+                                            }
+                                        }
+                                        let _ = event_tx.send(ClientEvent::RoomJoined {
+                                            room_id,
+                                            members: vec![peer],
+                                        });
+                                    }
+                                }
+                            }
+                            MSG_ROOM_KEY_DIST => {
+                                if let Ok(dist) = serde_json::from_slice::<SenderKeyDistribution>(&frame.ciphertext) {
+                                    let _ = storage.save_sender_key(
+                                        &dist.room_id,
+                                        &dist.sender_routing_id,
+                                        dist.key_id,
+                                        &dist.chain_key,
+                                        dist.counter,
+                                    );
+                                }
+                            }
+                            MSG_ROOM_MSG => {
+                                let room_id = frame.recipient_routing_id;
+                                let sender = frame.sender_routing_id;
+                                if let Ok(Some((key_id, ck, counter))) = storage.load_sender_key(&room_id, &sender) {
+                                    let mut sk = SenderKeyState::from_state(room_id, sender, key_id, ck, counter);
+                                    if let Ok(pt) = sk.decrypt(frame.counter, &frame.nonce, &frame.ciphertext) {
+                                        let _ = storage.save_sender_key(
+                                            &room_id,
+                                            &sender,
+                                            sk.key_id,
+                                            sk.chain_key(),
+                                            sk.counter(),
+                                        );
+                                        let plaintext = String::from_utf8_lossy(&pt).to_string();
+                                        let now = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .unwrap()
+                                            .as_secs();
+                                        let _ = storage.save_room_message(
+                                            &room_id,
+                                            &sender,
+                                            "received",
+                                            &plaintext,
+                                            now,
+                                            frame.counter,
+                                        );
+                                        let _ = event_tx.send(ClientEvent::RoomMessageReceived {
+                                            room_id,
+                                            sender,
+                                            plaintext,
+                                            counter: frame.counter,
+                                            timestamp: now,
+                                        });
+                                    }
+                                }
+                            }
+                            MSG_ROOM_LIST => {
+                                if let Ok(entries) = serde_json::from_slice::<Vec<RoomDirectoryEntry>>(&frame.ciphertext) {
+                                    let _ = event_tx.send(ClientEvent::HostedRoomsListed(entries));
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -706,6 +820,119 @@ impl MessengerClient {
             .ok_or("failed to load saved contact")?;
         let _ = self.event_tx.send(ClientEvent::PeerCertImported(row.clone()));
         Ok(row)
+    }
+
+    pub async fn create_or_join_room(
+        &mut self,
+        name: &str,
+        tier: RoomTier,
+        gate_rule: GateRule,
+        existing_room_id: Option<[u8; 32]>,
+        hosted: bool,
+        embed_origin: Option<String>,
+    ) -> Result<[u8; 32], Box<dyn std::error::Error + Send + Sync>> {
+        let room_id = existing_room_id
+            .unwrap_or_else(|| derive_room_id(&self.starknet_address, name));
+        let my_rid = self.routing_id();
+        if self.storage.load_sender_key(&room_id, &my_rid)?.is_none() {
+            let sk = SenderKeyState::generate(room_id, my_rid, 1);
+            self.storage
+                .save_sender_key(&room_id, &my_rid, sk.key_id, sk.chain_key(), sk.counter())?;
+        }
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let role = if existing_room_id.is_none() {
+            RoomRole::Admin
+        } else {
+            RoomRole::Member
+        };
+        let metadata = RoomMetadata {
+            room_id,
+            name: name.trim().to_string(),
+            creator_addr: self.starknet_address,
+            tier,
+            gate_rule: gate_rule.clone(),
+            hosted,
+            embed_origin,
+        };
+        self.storage.save_room(&RoomRow {
+            room_id,
+            name: metadata.name.clone(),
+            tier: tier.label().to_string(),
+            gate_rule_json: serde_json::to_string(&gate_rule)?,
+            my_role: format!("{:?}", role),
+            joined_at: now,
+        })?;
+
+        if let Some(ws) = &self.ws_sender {
+            if existing_room_id.is_none() {
+                let admin_json = serde_json::json!({
+                    "action": "create_or_update",
+                    "metadata": metadata,
+                });
+                let admin_frame =
+                    Frame::new_room_admin(my_rid, room_id, serde_json::to_vec(&admin_json)?);
+                ws.send(admin_frame.to_bytes())?;
+            }
+            let join_frame =
+                Frame::new_room_join(my_rid, room_id, serde_json::to_vec(&metadata)?);
+            ws.send(join_frame.to_bytes())?;
+        }
+        Ok(room_id)
+    }
+
+    pub async fn send_room_msg(
+        &mut self,
+        room_id: &[u8; 32],
+        text: &str,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let my_rid = self.routing_id();
+        let mut sk = match self.storage.load_sender_key(room_id, &my_rid)? {
+            Some((key_id, ck, counter)) => {
+                SenderKeyState::from_state(*room_id, my_rid, key_id, ck, counter)
+            }
+            None => SenderKeyState::generate(*room_id, my_rid, 1),
+        };
+        let (counter, nonce, payload) = sk
+            .encrypt(text.as_bytes())
+            .map_err(|e| format!("room encrypt failed: {e}"))?;
+        self.storage
+            .save_sender_key(room_id, &my_rid, sk.key_id, sk.chain_key(), sk.counter())?;
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        self.storage
+            .save_room_message(room_id, &my_rid, "sent", text, now, counter)?;
+
+        let frame = Frame::new_room_msg(my_rid, *room_id, counter, nonce, payload);
+        if let Some(ws) = &self.ws_sender {
+            ws.send(frame.to_bytes())?;
+        } else {
+            return Err("Not connected to relay".into());
+        }
+        Ok(counter)
+    }
+
+    pub async fn leave_room(
+        &mut self,
+        room_id: &[u8; 32],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let my_rid = self.routing_id();
+        if let Some(ws) = &self.ws_sender {
+            let f = Frame::new_room_leave(my_rid, *room_id);
+            let _ = ws.send(f.to_bytes());
+        }
+        self.storage.delete_room(room_id)?;
+        Ok(())
+    }
+
+    pub async fn list_hosted_rooms(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let frame = Frame::new_room_list(self.routing_id(), [0u8; 32], Vec::new());
+        if let Some(ws) = &self.ws_sender {
+            ws.send(frame.to_bytes())?;
+            Ok(())
+        } else {
+            Err("Not connected to relay".into())
+        }
     }
 
     pub fn disconnect(&mut self) {
