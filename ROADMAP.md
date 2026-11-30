@@ -25,6 +25,7 @@
 - [ ] **Signed Desktop/CLI Auto-Updater:** Serve `manifest.json` + binaries from `https://meduwire.com/releases/` via Caddy; verify Ed25519 release signatures before swapping binaries. *(Desktop/CLI only; mobile updates go through App Store / Play Store.)*
 - [ ] **Zero-IP-Log Caddy Config:** Remove `access.log` on `relay.meduwire.com` so client IPs are not persisted to disk.
 - [ ] **Automated CI/CD Deploy:** Wire `docker compose pull && docker compose up -d` (or Watchtower) to `.github/workflows/relay-release.yml` for ~15-second deploys.
+- [ ] **Relay Attestation & Verified Relay Registry:** Relays present a signed Heretic City attestation (or paid/staked Starknet relay license) during `MSG_AUTH_CHALLENGE` so clients display `✓ Verified Relay` vs `⚠ Unverified / Self-Hosted` and commercial/studio relay operators can license official status.
 
 ---
 

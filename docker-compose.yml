@@ -1,6 +1,7 @@
 services:
   meduwire-relay:
-    build: .
+    image: ghcr.io/heretic-city/meduwire-relay:latest
+    container_name: meduwire-relay
     restart: unless-stopped
     expose:
       - "9001"
@@ -11,6 +12,8 @@ services:
       - MEDUWIRE_MAX_TOTAL_QUEUE_BYTES=268435456
     volumes:
       - relay_data:/data
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     networks:
       - meduwire-net
 
@@ -30,6 +33,13 @@ services:
       - caddy_config:/config
     networks:
       - meduwire-net
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --label-enable --cleanup --interval 300
 
 networks:
   meduwire-net:
