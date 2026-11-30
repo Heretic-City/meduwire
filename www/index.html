@@ -5,16 +5,159 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MeduWire — by Heretic City</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0d0f14; color: #e8ecf2; max-width: 720px; margin: 4rem auto; padding: 0 1.5rem; line-height: 1.6; }
-    h1 { font-size: 2.2rem; margin-bottom: 0.2rem; }
-    .sub { color: #8c96a8; margin-top: 0; }
-    code { background: #191d26; padding: 0.2rem 0.45rem; border-radius: 4px; }
+    :root {
+      --bg: #0b0d12;
+      --card: #131722;
+      --border: #232a3b;
+      --text: #eef2f8;
+      --muted: #93a0b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 3rem 1.5rem 4rem;
+      line-height: 1.6;
+    }
+    .container { max-width: 880px; margin: 0 auto; }
+    header { margin-bottom: 2.5rem; }
+    h1 { font-size: 2.5rem; margin: 0 0 0.25rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); margin: 0 0 1rem; font-size: 1.05rem; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      background: rgba(34, 197, 94, 0.12);
+      color: var(--green);
+      border: 1px solid rgba(34, 197, 94, 0.3);
+      padding: 0.25rem 0.7rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 1rem;
+      margin: 2rem 0;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .card h2 { font-size: 1.15rem; margin: 0 0 0.35rem; }
+    .card p { color: var(--muted); font-size: 0.9rem; margin: 0 0 1rem; }
+    .btn {
+      display: inline-block;
+      text-align: center;
+      background: var(--accent);
+      color: #fff;
+      text-decoration: none;
+      font-weight: 600;
+      padding: 0.55rem 0.9rem;
+      border-radius: 6px;
+      font-size: 0.92rem;
+    }
+    .btn:hover { background: var(--accent-hover); }
+    .specs {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.25rem 1.5rem;
+      margin-top: 1.5rem;
+    }
+    .specs h3 { margin-top: 0; font-size: 1.05rem; }
+    code {
+      background: #1a2030;
+      padding: 0.15rem 0.4rem;
+      border-radius: 4px;
+      font-size: 0.9em;
+    }
+    footer {
+      margin-top: 2.5rem;
+      color: var(--muted);
+      font-size: 0.85rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1.25rem;
+    }
+    footer a { color: var(--muted); }
   </style>
 </head>
 <body>
-  <h1>MeduWire</h1>
-  <p class="sub">by Heretic City &middot; Pixelwalkers LLC</p>
-  <p>Hybrid post-quantum (X25519 + ML-KEM-768) end-to-end encrypted messaging with zero-plaintext relay routing.</p>
-  <p>Relay endpoint: <code>wss://relay.meduwire.com</code></p>
+  <div class="container">
+    <header>
+      <h1>MeduWire</h1>
+      <p class="sub">by Heretic City &middot; Pixelwalkers LLC</p>
+      <span class="pill">&#9679; Live Relay: wss://relay.meduwire.com</span>
+    </header>
+
+    <p>
+      Pure-Rust end-to-end encrypted messenger featuring hybrid post-quantum key exchange
+      (<code>X25519 + ML-KEM-768</code>), <code>XChaCha20-Poly1305</code> AEAD,
+      zero-plaintext routing, and dual-mode local or Starknet Mainnet identity.
+    </p>
+
+    <div class="grid">
+      <div class="card">
+        <div>
+          <h2>Windows (x64)</h2>
+          <p>Includes <code>meduwire-gui.exe</code> &amp; <code>meduwire.exe</code> CLI.</p>
+        </div>
+        <a class="btn" href="https://github.com/Heretic-City/meduwire/releases/latest/download/meduwire-windows-x64.zip">Download .zip</a>
+      </div>
+
+      <div class="card">
+        <div>
+          <h2>Linux (x64)</h2>
+          <p>Includes <code>meduwire-gui</code> &amp; <code>meduwire</code> CLI.</p>
+        </div>
+        <a class="btn" href="https://github.com/Heretic-City/meduwire/releases/latest/download/meduwire-linux-x64.tar.gz">Download .tar.gz</a>
+      </div>
+
+      <div class="card">
+        <div>
+          <h2>macOS (Apple Silicon)</h2>
+          <p>M1 / M2 / M3 / M4 (<code>arm64</code>) GUI &amp; CLI.</p>
+        </div>
+        <a class="btn" href="https://github.com/Heretic-City/meduwire/releases/latest/download/meduwire-macos-arm64.tar.gz">Download .tar.gz</a>
+      </div>
+
+      <div class="card">
+        <div>
+          <h2>macOS (Intel)</h2>
+          <p>x86_64 GUI &amp; CLI binaries.</p>
+        </div>
+        <a class="btn" href="https://github.com/Heretic-City/meduwire/releases/latest/download/meduwire-macos-x64.tar.gz">Download .tar.gz</a>
+      </div>
+    </div>
+
+    <div class="specs">
+      <h3>Quick Verification</h3>
+      <p>
+        All client &amp; core crates are open source (<code>MIT OR Apache-2.0</code>) and the relay
+        is <code>AGPL-3.0-only</code>.
+      </p>
+      <p>
+        CLI quickstart: <code>./meduwire --relay wss://relay.meduwire.com --name YourAlias</code>
+      </p>
+    </div>
+
+    <footer>
+      <span>&copy; 2026 Pixelwalkers LLC</span>
+      <a href="https://github.com/Heretic-City/meduwire">GitHub Repository</a>
+      <a href="https://github.com/Heretic-City/meduwire/releases">All Releases</a>
+    </footer>
+  </div>
 </body>
 </html>
