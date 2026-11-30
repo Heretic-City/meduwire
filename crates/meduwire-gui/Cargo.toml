@@ -1,0 +1,19 @@
+[package]
+name = "meduwire-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "meduwire-gui"
+path = "src/main.rs"
+
+[dependencies]
+meduwire-crypto = { path = "../meduwire-crypto" }
+meduwire-storage = { path = "../meduwire-storage" }
+meduwire-cli = { path = "../meduwire-cli" }
+eframe = { workspace = true }
+egui = { workspace = true }
+tokio = { workspace = true }
+hex = { workspace = true }

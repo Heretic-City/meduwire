@@ -1,0 +1,34 @@
+[package]
+name = "meduwire-crypto"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "meduwire_crypto"
+path = "src/lib.rs"
+
+[dependencies]
+ed25519-dalek = { workspace = true }
+x25519-dalek = { workspace = true }
+chacha20poly1305 = { workspace = true }
+blake2 = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+rand = { workspace = true }
+rand_core = { workspace = true }
+subtle = { workspace = true }
+async-trait = { workspace = true }
+sha3 = { workspace = true }
+starknet-crypto = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+ml-kem = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

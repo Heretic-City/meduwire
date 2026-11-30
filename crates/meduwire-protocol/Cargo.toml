@@ -1,0 +1,15 @@
+[package]
+name = "meduwire-protocol"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "meduwire_protocol"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+rand = { workspace = true }

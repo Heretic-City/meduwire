@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/meduwire-crypto",
+    "crates/meduwire-protocol",
+    "crates/meduwire-storage",
+    "crates/meduwire-relay",
+    "crates/meduwire-cli",
+    "crates/meduwire-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Pixelwalkers LLC <ops@meduwire.com>"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["fast", "zeroize", "rand_core"] }
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+blake2 = { version = "0.10", default-features = false }
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = { version = "1.7", default-features = false, features = ["alloc"] }
+zeroize_derive = "=1.4.2"
+idna = "=0.5.0"
+url = "=2.5.0"
+backtrace = "=0.3.71"
+rand = "0.8"
+rand_core = { version = "0.6", features = ["std"] }
+subtle = "2.5"
+async-trait = "0.1"
+hex = "0.4"
+base64 = "0.21"
+rusqlite = { version = "0.30", features = ["bundled"] }
+sha3 = "0.10"
+starknet-crypto = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ml-kem = { version = "0.2", features = ["zeroize"] }
+keyring = "3"
+eframe = "0.28"
+egui = "0.28"
+tokio = { version = "=1.38.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio-tungstenite = { version = "0.20", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[package]
+name = "meduwire"
+version.workspace = true
+edition.workspace = true
+
+[dev-dependencies]
+meduwire-crypto = { path = "crates/meduwire-crypto" }
+meduwire-protocol = { path = "crates/meduwire-protocol" }
+meduwire-storage = { path = "crates/meduwire-storage" }
+meduwire-relay = { path = "crates/meduwire-relay" }
+meduwire-cli = { path = "crates/meduwire-cli" }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+zeroize_derive = { workspace = true }
+idna = { workspace = true }
+url = { workspace = true }
+backtrace = { workspace = true }
+
+[[test]]
+name = "e2e_smoke"
+path = "tests/e2e_smoke.rs"

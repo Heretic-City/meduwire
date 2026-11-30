@@ -1,0 +1,41 @@
+services:
+  meduwire-relay:
+    build: .
+    restart: unless-stopped
+    expose:
+      - "9001"
+    environment:
+      - MEDUWIRE_BIND_ADDR=0.0.0.0:9001
+      - MEDUWIRE_QUEUE_DB=/data/relay_queue.db
+      - MEDUWIRE_MAX_QUEUE_PER_PEER=500
+      - MEDUWIRE_MAX_TOTAL_QUEUE_BYTES=268435456
+    volumes:
+      - relay_data:/data
+    networks:
+      - meduwire-net
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - RELAY_DOMAIN=${RELAY_DOMAIN:-relay.meduwire.com}
+      - ROOT_DOMAIN=${ROOT_DOMAIN:-meduwire.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./www:/srv/www:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - meduwire-net
+
+networks:
+  meduwire-net:
+    driver: bridge
+
+volumes:
+  relay_data:
+  caddy_data:
+  caddy_config:

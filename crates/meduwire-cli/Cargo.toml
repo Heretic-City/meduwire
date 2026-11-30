@@ -1,0 +1,24 @@
+[package]
+name = "meduwire-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+meduwire-crypto = { path = "../meduwire-crypto" }
+meduwire-protocol = { path = "../meduwire-protocol" }
+meduwire-storage = { path = "../meduwire-storage" }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+
+[lib]
+name = "meduwire_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "meduwire"
+path = "src/main.rs"

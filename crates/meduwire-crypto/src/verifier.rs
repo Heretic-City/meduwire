@@ -1,0 +1,470 @@
+use async_trait::async_trait;
+use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey, Signature};
+
+use crate::cert::{AuthError, DeviceCert, AUTH_TYPE_LOCAL, AUTH_TYPE_STARKNET};
+use crate::keys::derive_local_address;
+
+// ---------------------------------------------------------------------------
+// IdentityVerifier trait
+// ---------------------------------------------------------------------------
+
+#[async_trait]
+pub trait IdentityVerifier: Send + Sync {
+    /// Verify that `cert` is currently valid and bears a legitimate wallet
+    /// signature.  `now_unix` is the current unix epoch in seconds.
+    async fn verify_device_cert(
+        &self,
+        cert: &DeviceCert,
+        now_unix: u64,
+    ) -> Result<(), AuthError>;
+}
+
+// ---------------------------------------------------------------------------
+// LocalMockVerifier — for tests and local development
+// ---------------------------------------------------------------------------
+
+/// A mock verifier that uses an Ed25519 root key to sign/verify certs instead
+/// of calling Starknet.  The "wallet signature" is an Ed25519 signature over
+/// [`DeviceCert::signing_payload`] stored in `wallet_signature[0..2]` (two
+/// 32‑byte felt words = 64 bytes).
+pub struct LocalMockVerifier {
+    root_key: SigningKey,
+}
+
+impl LocalMockVerifier {
+    /// Create a verifier from a 32‑byte root secret.
+    pub fn new(root_secret: [u8; 32]) -> Self {
+        Self {
+            root_key: SigningKey::from_bytes(&root_secret),
+        }
+    }
+
+    /// Return the root verifying (public) key bytes.
+    pub fn root_pk(&self) -> [u8; 32] {
+        self.root_key.verifying_key().to_bytes()
+    }
+
+    /// Sign `cert` with the mock root key and store the signature in
+    /// `wallet_signature` as two 32‑byte felt words.
+    pub fn mock_sign_cert(&self, cert: &mut DeviceCert) {
+        let payload = cert.signing_payload();
+        let sig: Signature = self.root_key.sign(&payload);
+        let sig_bytes = sig.to_bytes();
+        let mut felt0 = [0u8; 32];
+        let mut felt1 = [0u8; 32];
+        felt0.copy_from_slice(&sig_bytes[..32]);
+        felt1.copy_from_slice(&sig_bytes[32..64]);
+        cert.wallet_signature = vec![felt0, felt1];
+    }
+}
+
+#[async_trait]
+impl IdentityVerifier for LocalMockVerifier {
+    async fn verify_device_cert(
+        &self,
+        cert: &DeviceCert,
+        now_unix: u64,
+    ) -> Result<(), AuthError> {
+        // 1. Expiry check
+        if cert.is_expired(now_unix) {
+            return Err(AuthError::Expired);
+        }
+
+        // 2. Reconstruct Ed25519 signature from wallet_signature[0..2]
+        if cert.wallet_signature.len() < 2 {
+            return Err(AuthError::InvalidSignature);
+        }
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes[..32].copy_from_slice(&cert.wallet_signature[0]);
+        sig_bytes[32..64].copy_from_slice(&cert.wallet_signature[1]);
+        let signature = Signature::from_bytes(&sig_bytes);
+
+        // 3. Verify against root public key
+        let verifying_key = self.root_key.verifying_key();
+        let payload = cert.signing_payload();
+        verifying_key
+            .verify(&payload, &signature)
+            .map_err(|_| AuthError::InvalidSignature)?;
+
+        Ok(())
+    }
+}
+
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+use serde_json::json;
+use sha3::{Digest, Keccak256};
+use starknet_crypto::{poseidon_hash_many, Felt};
+
+fn starknet_keccak(data: &[u8]) -> Felt {
+    let mut hash: [u8; 32] = Keccak256::digest(data).into();
+    hash[0] &= 0x03; // mask to 250 bits
+    Felt::from_bytes_be(&hash)
+}
+
+fn snip12_domain_hash(chain_id: Felt) -> Felt {
+    let domain_type_hash = Felt::from_hex_unchecked(
+        "0x1ff2f602e42168014d405a94f75e8a93d640751d71d16311266e140d8b0a210",
+    );
+    poseidon_hash_many(&[
+        domain_type_hash,
+        Felt::from_bytes_be_slice(b"MeduWire"),
+        Felt::from_bytes_be_slice(b"1"),
+        chain_id,
+        Felt::ONE, // revision = 1
+    ])
+}
+
+fn device_cert_struct_hash(cert: &DeviceCert) -> Felt {
+    let type_hash = starknet_keccak(
+        b"\"DeviceCert\"(\"account\":\"ContractAddress\",\"sign_pk_low\":\"u128\",\"sign_pk_high\":\"u128\",\"kex_pk_low\":\"u128\",\"kex_pk_high\":\"u128\",\"nonce\":\"u128\",\"issued_at\":\"timestamp\",\"expires_at\":\"timestamp\")",
+    );
+
+    let account = Felt::from_bytes_be(&cert.starknet_address);
+    let (sign_low, sign_high) = split_u256_be(&cert.device_sign_pk);
+    let (kex_low, kex_high) = split_u256_be(&cert.device_kex_pk);
+
+    poseidon_hash_many(&[
+        type_hash,
+        account,
+        Felt::from(sign_low),
+        Felt::from(sign_high),
+        Felt::from(kex_low),
+        Felt::from(kex_high),
+        Felt::from(cert.nonce as u128),
+        Felt::from(cert.issued_at),
+        Felt::from(cert.expires_at),
+    ])
+}
+
+pub fn compute_snip12_message_hash(cert: &DeviceCert) -> Felt {
+    let chain_id = Felt::from_bytes_be(&cert.chain_id);
+    let account = Felt::from_bytes_be(&cert.starknet_address);
+    poseidon_hash_many(&[
+        Felt::from_bytes_be_slice(b"StarkNet Message"),
+        snip12_domain_hash(chain_id),
+        account,
+        device_cert_struct_hash(cert),
+    ])
+}
+
+fn split_u256_be(bytes: &[u8; 32]) -> (u128, u128) {
+    let high = u128::from_be_bytes(bytes[0..16].try_into().unwrap());
+    let low = u128::from_be_bytes(bytes[16..32].try_into().unwrap());
+    (low, high)
+}
+
+pub struct StarknetRpcVerifier {
+    rpc_url: String,
+    http: reqwest::Client,
+    cache: RwLock<HashMap<[u8; 32], Instant>>,
+    cache_ttl: Duration,
+}
+
+impl StarknetRpcVerifier {
+    pub fn new(rpc_url: impl Into<String>, cache_ttl: Duration) -> Self {
+        Self {
+            rpc_url: rpc_url.into(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .expect("reqwest client"),
+            cache: RwLock::new(HashMap::new()),
+            cache_ttl,
+        }
+    }
+}
+
+#[async_trait]
+impl IdentityVerifier for StarknetRpcVerifier {
+    async fn verify_device_cert(&self, cert: &DeviceCert, now_unix: u64) -> Result<(), AuthError> {
+        if cert.is_expired(now_unix) {
+            return Err(AuthError::Expired);
+        }
+        if cert.wallet_signature.is_empty() {
+            return Err(AuthError::InvalidSignature);
+        }
+
+        let rid = cert.routing_id();
+        if let Ok(guard) = self.cache.read() {
+            if let Some(&verified_at) = guard.get(&rid) {
+                if verified_at.elapsed() < self.cache_ttl {
+                    return Ok(());
+                }
+            }
+        }
+
+        let msg_hash = compute_snip12_message_hash(cert);
+        let selector = "0x028420862938116cb3bbdbedee07451ccc54d4e947f0d29e95027a3357f0c92b";
+        let contract_addr = format!("0x{}", hex::encode(cert.starknet_address));
+
+        let mut calldata = Vec::with_capacity(2 + cert.wallet_signature.len());
+        calldata.push(format!("{:#x}", msg_hash));
+        calldata.push(format!("{:#x}", cert.wallet_signature.len()));
+        for sig_felt in &cert.wallet_signature {
+            calldata.push(format!("0x{}", hex::encode(sig_felt)));
+        }
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "starknet_call",
+            "params": {
+                "request": {
+                    "contract_address": contract_addr,
+                    "entry_point_selector": selector,
+                    "calldata": calldata
+                },
+                "block_id": "latest"
+            }
+        });
+
+        let resp: serde_json::Value = self
+            .http
+            .post(&self.rpc_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AuthError::VerificationFailed(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| AuthError::VerificationFailed(e.to_string()))?;
+
+        let is_valid = resp["result"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .map(|hex_str| {
+                Felt::from_hex(hex_str)
+                    .map(|f| f == Felt::from_bytes_be_slice(b"VALID"))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+
+        if !is_valid {
+            return Err(AuthError::InvalidSignature);
+        }
+
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(rid, Instant::now());
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LocalRootVerifier (auth_type = 0x01) + CompositeVerifier
+// ---------------------------------------------------------------------------
+
+/// Sign a `DeviceCert` with a local Ed25519 root key (`auth_type = 0x01`).
+/// Sets `cert.auth_type = AUTH_TYPE_LOCAL`, `cert.starknet_address = BLAKE2b-256(b"meduwire-local-v1" || root_pk)`,
+/// and stores `[root_pk, sig[0..32], sig[32..64]]` in `cert.wallet_signature`.
+pub fn sign_local_cert(root_secret: &[u8; 32], cert: &mut DeviceCert) {
+    let signing_key = SigningKey::from_bytes(root_secret);
+    let root_pk = signing_key.verifying_key().to_bytes();
+    cert.auth_type = AUTH_TYPE_LOCAL;
+    cert.starknet_address = derive_local_address(&root_pk);
+    let payload = cert.signing_payload();
+    let sig: Signature = signing_key.sign(&payload);
+    let sig_bytes = sig.to_bytes();
+    let mut s0 = [0u8; 32];
+    let mut s1 = [0u8; 32];
+    s0.copy_from_slice(&sig_bytes[..32]);
+    s1.copy_from_slice(&sig_bytes[32..64]);
+    cert.wallet_signature = vec![root_pk, s0, s1];
+}
+
+/// Verifies `auth_type = 0x01` (Zero-Wallet Quick Start) certificates locally via Ed25519.
+#[derive(Default)]
+pub struct LocalRootVerifier;
+
+impl LocalRootVerifier {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl IdentityVerifier for LocalRootVerifier {
+    async fn verify_device_cert(&self, cert: &DeviceCert, now_unix: u64) -> Result<(), AuthError> {
+        if cert.is_expired(now_unix) {
+            return Err(AuthError::Expired);
+        }
+        if cert.auth_type != AUTH_TYPE_LOCAL {
+            return Err(AuthError::VerificationFailed("expected AUTH_TYPE_LOCAL".into()));
+        }
+        if cert.wallet_signature.len() < 3 {
+            return Err(AuthError::InvalidSignature);
+        }
+
+        let root_pk = cert.wallet_signature[0];
+        if derive_local_address(&root_pk) != cert.starknet_address {
+            return Err(AuthError::InvalidSignature);
+        }
+
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes[..32].copy_from_slice(&cert.wallet_signature[1]);
+        sig_bytes[32..64].copy_from_slice(&cert.wallet_signature[2]);
+        let signature = Signature::from_bytes(&sig_bytes);
+
+        let verifying_key =
+            VerifyingKey::from_bytes(&root_pk).map_err(|_| AuthError::InvalidSignature)?;
+        let payload = cert.signing_payload();
+        verifying_key
+            .verify(&payload, &signature)
+            .map_err(|_| AuthError::InvalidSignature)?;
+
+        Ok(())
+    }
+}
+
+/// Routes `auth_type = 0x01` to [`LocalRootVerifier`] and `auth_type = 0x02` to a
+/// Starknet verifier ([`StarknetRpcVerifier`] in production, or [`LocalMockVerifier`] in mock mode).
+pub struct CompositeVerifier {
+    local: LocalRootVerifier,
+    starknet: std::sync::Arc<dyn IdentityVerifier>,
+}
+
+impl CompositeVerifier {
+    pub fn new(starknet_verifier: std::sync::Arc<dyn IdentityVerifier>) -> Self {
+        Self {
+            local: LocalRootVerifier::new(),
+            starknet: starknet_verifier,
+        }
+    }
+}
+
+#[async_trait]
+impl IdentityVerifier for CompositeVerifier {
+    async fn verify_device_cert(&self, cert: &DeviceCert, now_unix: u64) -> Result<(), AuthError> {
+        match cert.auth_type {
+            AUTH_TYPE_LOCAL => self.local.verify_device_cert(cert, now_unix).await,
+            AUTH_TYPE_STARKNET => self.starknet.verify_device_cert(cert, now_unix).await,
+            other => Err(AuthError::VerificationFailed(format!(
+                "unsupported auth_type: 0x{:02x}",
+                other
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_cert(issued_at: u64, expires_at: u64) -> DeviceCert {
+        DeviceCert {
+            version: 1,
+            auth_type: AUTH_TYPE_STARKNET,
+            chain_id: crate::SN_MAIN,
+            starknet_address: [0x02; 32],
+            device_sign_pk: [0x03; 32],
+            device_kex_pk: [0x04; 32],
+            device_pq_kex_pk: Vec::new(),
+            nonce: 1,
+            issued_at,
+            expires_at,
+            wallet_signature: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_sign_and_verify() {
+        let verifier = LocalMockVerifier::new([0xAA; 32]);
+        let mut cert = make_cert(1_000, 2_000);
+        verifier.mock_sign_cert(&mut cert);
+
+        let result = verifier.verify_device_cert(&cert, 1_500).await;
+        assert!(result.is_ok(), "valid cert should verify");
+    }
+
+    #[tokio::test]
+    async fn mock_rejects_expired() {
+        let verifier = LocalMockVerifier::new([0xAA; 32]);
+        let mut cert = make_cert(1_000, 2_000);
+        verifier.mock_sign_cert(&mut cert);
+
+        let result = verifier.verify_device_cert(&cert, 2_000).await;
+        assert!(matches!(result, Err(AuthError::Expired)));
+    }
+
+    #[tokio::test]
+    async fn mock_rejects_tampered() {
+        let verifier = LocalMockVerifier::new([0xAA; 32]);
+        let mut cert = make_cert(1_000, 2_000);
+        verifier.mock_sign_cert(&mut cert);
+        // Tamper with a field after signing
+        cert.nonce = 999;
+
+        let result = verifier.verify_device_cert(&cert, 1_500).await;
+        assert!(matches!(result, Err(AuthError::InvalidSignature)));
+    }
+
+    #[tokio::test]
+    async fn mock_rejects_wrong_root_key() {
+        let signer = LocalMockVerifier::new([0xAA; 32]);
+        let verifier = LocalMockVerifier::new([0xBB; 32]); // different root
+        let mut cert = make_cert(1_000, 2_000);
+        signer.mock_sign_cert(&mut cert);
+
+        let result = verifier.verify_device_cert(&cert, 1_500).await;
+        assert!(matches!(result, Err(AuthError::InvalidSignature)));
+    }
+
+    #[tokio::test]
+    async fn starknet_stub_returns_unimplemented() {
+        let v = StarknetRpcVerifier::new("http://localhost", Duration::from_secs(60));
+        let cert = make_cert(1_000, 2_000);
+        let result = v.verify_device_cert(&cert, 1_500).await;
+        assert!(matches!(result, Err(AuthError::InvalidSignature | AuthError::VerificationFailed(_))));
+    }
+
+    #[test]
+    fn test_snip12_hash_deterministic() {
+        let cert = make_cert(1_000, 2_000);
+        let hash1 = compute_snip12_message_hash(&cert);
+        let hash2 = compute_snip12_message_hash(&cert);
+        assert_eq!(hash1, hash2);
+        assert_ne!(hash1, Felt::ZERO);
+    }
+
+    #[tokio::test]
+    async fn local_auth_0x01_and_composite_verifier() {
+        let root_secret = [0x55; 32];
+        let mut cert = make_cert(1_000, 2_000);
+        cert.version = 2;
+        cert.device_pq_kex_pk = vec![0x77; 1184];
+        sign_local_cert(&root_secret, &mut cert);
+
+        let mock_sn = std::sync::Arc::new(LocalMockVerifier::new([0xAA; 32]));
+        let composite = CompositeVerifier::new(mock_sn.clone());
+
+        // 0x01 routes to LocalRootVerifier and succeeds
+        assert!(composite.verify_device_cert(&cert, 1_500).await.is_ok());
+
+        // Roundtrip bytes preserves auth_type = 0x01
+        let decoded = DeviceCert::from_bytes(&cert.to_bytes()).unwrap();
+        assert_eq!(decoded.auth_type, AUTH_TYPE_LOCAL);
+        assert!(composite.verify_device_cert(&decoded, 1_500).await.is_ok());
+
+        // Tampered address fails
+        let mut bad_addr = decoded.clone();
+        bad_addr.starknet_address[0] ^= 0xFF;
+        assert!(matches!(
+            composite.verify_device_cert(&bad_addr, 1_500).await,
+            Err(AuthError::InvalidSignature)
+        ));
+
+        // 0x02 routes to Starknet verifier (LocalMockVerifier in test)
+        let mut sn_cert = make_cert(1_000, 2_000);
+        sn_cert.version = 2;
+        sn_cert.auth_type = AUTH_TYPE_STARKNET;
+        mock_sn.mock_sign_cert(&mut sn_cert);
+        assert!(composite.verify_device_cert(&sn_cert, 1_500).await.is_ok());
+    }
+}

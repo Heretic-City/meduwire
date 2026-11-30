@@ -1,0 +1,20 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Local toolchains, private repos & archives
+/tools/
+/private/
+*.tar.gz
+*.zip
+
+# Local encrypted databases & test state
+*.db
+*.db-shm
+*.db-wal
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
