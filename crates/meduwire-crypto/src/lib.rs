@@ -27,8 +27,10 @@ pub const DEFAULT_STARKNET_RPC_URL: &str = "https://starknet-mainnet.public.blas
 
 pub use keys::{DeviceKeyPair, derive_routing_id, derive_local_address};
 pub use cert::{DeviceCert, AuthError, AUTH_TYPE_LOCAL, AUTH_TYPE_STARKNET};
+#[cfg(not(target_arch = "wasm32"))]
+pub use verifier::StarknetRpcVerifier;
 pub use verifier::{
-    IdentityVerifier, LocalMockVerifier, LocalRootVerifier, StarknetRpcVerifier,
+    IdentityVerifier, LocalMockVerifier, LocalRootVerifier,
     CompositeVerifier, compute_snip12_message_hash, sign_local_cert,
 };
 pub use ratchet::ChainRatchet;

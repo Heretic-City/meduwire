@@ -24,11 +24,13 @@ subtle = { workspace = true }
 async-trait = { workspace = true }
 sha3 = { workspace = true }
 starknet-crypto = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
 ml-kem = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

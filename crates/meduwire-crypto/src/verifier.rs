@@ -90,9 +90,13 @@ impl IdentityVerifier for LocalMockVerifier {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::RwLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 use sha3::{Digest, Keccak256};
 use starknet_crypto::{poseidon_hash_many, Felt};
@@ -155,6 +159,7 @@ fn split_u256_be(bytes: &[u8; 32]) -> (u128, u128) {
     (low, high)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct StarknetRpcVerifier {
     rpc_url: String,
     http: reqwest::Client,
@@ -162,6 +167,7 @@ pub struct StarknetRpcVerifier {
     cache_ttl: Duration,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl StarknetRpcVerifier {
     pub fn new(rpc_url: impl Into<String>, cache_ttl: Duration) -> Self {
         Self {
@@ -176,6 +182,7 @@ impl StarknetRpcVerifier {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 impl IdentityVerifier for StarknetRpcVerifier {
     async fn verify_device_cert(&self, cert: &DeviceCert, now_unix: u64) -> Result<(), AuthError> {
@@ -253,6 +260,7 @@ impl IdentityVerifier for StarknetRpcVerifier {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl StarknetRpcVerifier {
     /// Compute Starknet `sn_keccak` entry-point selector from function name.
     pub fn sn_selector(name: &str) -> Felt {
@@ -687,6 +695,7 @@ mod tests {
         assert!(!tampered.verify(&authority_pk, 1_900_000_000));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn gatekeeper_rules_and_selector_check() {
         use crate::rooms::GateRule;
