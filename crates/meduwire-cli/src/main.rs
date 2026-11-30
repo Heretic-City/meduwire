@@ -277,6 +277,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         print!("> ");
                         let _ = io::stdout().flush();
                     }
+                    ClientEvent::DeliveryBlocked { peer } => {
+                        let peer_hex = hex::encode(peer);
+                        let label = alias_map
+                            .iter()
+                            .find(|(_, &rid)| rid == peer)
+                            .map(|(a, _)| a.as_str())
+                            .unwrap_or(&peer_hex[..12]);
+                        println!("\n[!] Message not delivered: {} has blocked you.", label);
+                        print!("> ");
+                        let _ = io::stdout().flush();
+                    }
                 }
             }
             Some(line) = input_rx.recv() => {
@@ -423,6 +434,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 } else if line == "/utc" || line == "/toggle utc" {
                     show_utc = !show_utc;
                     println!("[*] UTC timestamps: {}", if show_utc { "ON" } else { "OFF" });
+                } else if line == "/toggle accept_unknown" || line == "/accept_unknown" {
+                    let next = !client.accept_unknown.load(std::sync::atomic::Ordering::Relaxed);
+                    client.set_accept_unknown(next);
+                    println!("[*] Accept messages from anyone: {}", if next { "ON" } else { "OFF" });
+                } else if line.starts_with("/sendfile ") {
+                    let parts: Vec<&str> = line[10..].split_whitespace().collect();
+                    if parts.len() != 4 {
+                        println!("Usage: /sendfile <routing_id_or_alias> <file_path> <presigned_put_url> <download_url>");
+                        continue;
+                    }
+                    let target_rid: Option<[u8; 32]> = if let Some(&rid) = alias_map.get(parts[0]) {
+                        Some(rid)
+                    } else if let Ok(bytes) = hex::decode(parts[0]) {
+                        bytes.try_into().ok()
+                    } else {
+                        None
+                    };
+                    let Some(rid) = target_rid else {
+                        println!("[-] Unknown routing_id or alias '{}'", parts[0]);
+                        continue;
+                    };
+                    match meduwire_cli::upload_encrypted_media(std::path::Path::new(parts[1]), parts[2], parts[3]).await {
+                        Ok(env) => match env.to_wire_text() {
+                            Ok(wire) => match client.send_msg(&rid, &wire).await {
+                                Ok(ctr) => println!("[--> FILE] Encrypted & sent '{}' (ctr {})", env.filename, ctr),
+                                Err(e) => println!("[-] File message send failed: {e}"),
+                            },
+                            Err(e) => println!("[-] Envelope error: {e}"),
+                        },
+                        Err(e) => println!("[-] Upload failed: {e}"),
+                    }
+                } else if line.starts_with("/savefile ") {
+                    let parts: Vec<&str> = line[10..].splitn(2, ' ').collect();
+                    let Some(env) = meduwire_crypto::MediaEnvelope::from_wire_text(parts[0]) else {
+                        println!("Usage: /savefile <meduwire-media-v1:...> [dest_dir]");
+                        continue;
+                    };
+                    let dest = parts.get(1).copied().unwrap_or("downloads");
+                    match meduwire_cli::download_and_decrypt_media(&env, std::path::Path::new(dest)).await {
+                        Ok(path) => println!("[+] Decrypted & saved to {}", path.display()),
+                        Err(e) => println!("[-] Save failed: {e}"),
+                    }
                 } else if line == "/update" {
                     println!("[*] Checking {} for signed updates...", meduwire_cli::DEFAULT_MANIFEST_URL);
                     match meduwire_cli::check_for_updates(

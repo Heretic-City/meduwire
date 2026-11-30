@@ -23,6 +23,7 @@
 
 ## Phase 2 — Signed Auto-Patcher & Zero-Log Hardening
 - [x] **Signed Desktop/CLI Auto-Updater Core:** `ReleaseManifest` + Ed25519 signature verification (`meduwire_cli::updater`) + `/update` in CLI, `sign-manifest` CI helper, and **Check for Updates** in GUI (serving `manifest.json` from `https://meduwire.com/releases/` / GitHub Releases). *(Desktop/CLI only; mobile updates go through App Store / Play Store.)*
+- [ ] **Auto-Updater Remainder:** Add `MEDUWIRE_RELEASE_SIGNING_KEY_HEX` GitHub Secret + pin `OFFICIAL_RELEASE_PK` in `updater.rs`, point/redirect `manifest.json` to GitHub Releases `latest/download/manifest.json`, and optionally add one-click download + SHA-256 verify + self-replace & restart.
 - [x] **Zero-IP-Log Caddy Config:** Set `output discard` on `relay.meduwire.com` in `Caddyfile` so client IPs are not persisted to disk.
 - [x] **Automated CI/CD Deploy & Signing Hooks:** Wired `test` gate (`cargo test --workspace`), GHCR image build + Watchtower auto-updates on `meduwire-relay-vm`, Azure Artifact Signing + Apple Developer notarization hooks, and signed `manifest.json` generation in `client-release.yml`.
 - [x] **Relay Attestation Core:** Added `RelayAttestation` Ed25519 verification in `meduwire-crypto` and Official vs. Custom Relay indicator in GUI Settings.
@@ -47,9 +48,9 @@
 - **Viability:** **High.** Reuses the `meduwire-wasm` (`wasm32`) client + `0x01` ephemeral session keys generated silently in `sessionStorage`/`IndexedDB`—visitors chime in with **zero signup and zero download**, or optionally connect their existing MeduWire / Starknet identity.
 - **Strategic Value:** **Very High (Primary Growth Wedge).** Solves the messenger cold-start problem by turning any blog, game portal, or Starknet dApp into a zero-install MeduWire entry point, and creates a B2B/Creator upgrade path (*"Embed an encrypted/token-gated MeduWire channel on your site"*).
 - **Deliverables:**
-  - [ ] Lightweight `<script src="https://meduwire.com/embed.js" data-room="...">` Web Component powered by `meduwire-wasm`.
-  - [ ] Clear distinction between **Public Signed Channels** (tamper-proof authorship + spam rate-limiting/PoW) and **Private / Token-Gated Embedded Rooms**.
-  - [ ] *"Continue in MeduWire App"* handoff button converting site visitors into desktop/mobile/Unity users.
+  - [x] Lightweight `<script src="https://meduwire.com/embed.js" data-room="...">` Web Component (`www/embed.js` + `www/embed-demo.html`) powered by `meduwire-wasm`.
+  - [x] Clear distinction between **Public Signed Channels** (tamper-proof authorship + spam rate-limiting) and **Private / Token-Gated Embedded Rooms**.
+  - [x] *"Continue in MeduWire App"* handoff button converting site visitors into desktop/mobile/Unity users.
 
 ---
 
@@ -57,7 +58,7 @@
 Everything required to sustainably command **\$7.99/month** at **>95% gross margin** while staying non-custodial and store-compliant:
 
 1. **Zero-Egress Encrypted Media & File Sharing:**
-   - Client encrypts images, voice notes, and files locally (`XChaCha20-Poly1305`), uploads opaque blobs via presigned URLs to **Cloudflare R2** (\$0.015/GB/mo, **\$0 egress** with 14–30 day TTL), and sends `{ url, sha256, file_key }` inside the E2EE frame.
+   - [x] Client encrypts images, voice notes, and files locally (`XChaCha20-Poly1305` in `meduwire-crypto::media`), uploads opaque blobs via presigned URLs to **Cloudflare R2** (\$0.015/GB/mo, **\$0 egress** with 14–30 day TTL), and sends `meduwire-media-v1:` `{ url, sha256, file_key, nonce }` inside the E2EE frame (wired into CLI `/sendfile`/`/savefile` and GUI 📎 attachment + Download & Decrypt). *(Pending: R2 bucket + presigner worker provisioning.)*
 2. **Live Encrypted Voice & Video (WebRTC + Minimal TURN):**
    - Signaling over `meduwire-relay`; media streams P2P via WebRTC with a lightweight TURN fallback only for strict NATs.
 3. **Mobile Apps (iOS + Android) + Opaque Push Notifications:**
@@ -75,3 +76,22 @@ Everything required to sustainably command **\$7.99/month** at **>95% gross marg
 - [ ] **Stripped Bramble Fork (`meduwire-wallet`):** Isolated behind `IdentityVerifier` / signer traits in both CLI and GUI, scoped to MeduWire ecosystem contracts.
 - [ ] **Starknet Account Abstraction + Paymaster:** Gasless 1-click Ekubo/AVNU swaps and room-pass purchases directly from the user's non-custodial smart account (preserving zero-custody liability, paired with encrypted recovery so users never lose Spoks or balances).
 - *(Backlog — Deferred: Minimal CEX evaluation.)*
+
+---
+
+## Relay Scaling & High-Concurrency Playbook
+- **Single-Node Ceiling (`meduwire-relay-vm`):** No hardcoded connection limit in `meduwire-relay`; each idle WebSocket uses ~16–32 KiB RAM + 1 file descriptor (`5k–15k` on a 1–2 GB VM, `50k–100k+` on a 4–8 GB VM with raised `nofile`).
+- [ ] **Emergency Vertical Scale (Zero Code Changes):** Resize `meduwire-relay-vm` in GCP Console and set `--ulimit nofile=1048576:1048576` on the relay Docker container.
+- [ ] **Horizontal Multi-Relay Sharding:** Deploy regional/overflow relays (`relay2.meduwire.com`) for dedicated games or communities, plus an optional Redis/NATS pubsub backplane if cross-relay live room fan-out is ever needed.
+
+---
+
+## Post-Launch — Embedded Unity WebGL Game Launcher (`wry` WebView)
+- [ ] **Lightweight OS WebView Takeover:** Embed `wry` (Edge WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux — zero bundled Chromium) inside `meduwire-gui` so a game room can launch/dock a hosted Pixelwalkers Unity WebGL game (`Xandrian Tale`, `Bankoku Wars`) directly in-app, passing the active MeduWire identity/room context via JS bridge. *(Scheduled after Phase 5–6 billing and media so it doesn't delay \$7.99/mo launch.)*
+
+---
+
+## Client UX & Moderation Polish
+- [x] **Blocked Contacts List & Unblock:** Show a **Blocked Contacts** list in GUI Settings (preserving the user's set alias) with a 1-click **Unblock** action.
+- [x] **Blocked Delivery Notice:** Notify the sender when they attempt to message someone who has blocked them that delivery is not possible.
+- [x] **Invite Copied Auto-Reset:** Revert the **"Invite Link Copied"** button label back to **"Copy Invite Link"** after 3 seconds since the clipboard may change.

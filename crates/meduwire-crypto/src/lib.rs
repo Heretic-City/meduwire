@@ -7,6 +7,7 @@ pub mod ratchet;
 pub mod aead;
 pub mod session;
 pub mod rooms;
+pub mod media;
 
 /// Starknet Mainnet chain ID ("SN_MAIN" right-aligned in a 32-byte felt representation)
 pub const SN_MAIN: [u8; 32] = {
@@ -36,4 +37,7 @@ pub use session::SessionSetup;
 pub use rooms::{
     derive_room_id, GateRule, RoomDirectoryEntry, RoomMetadata, RoomRole, RoomTier,
     SenderKeyDistribution, SenderKeyState,
+};
+pub use media::{
+    decrypt_media, encrypt_media, EncryptedMediaBlob, MediaEnvelope, MEDIA_ENVELOPE_PREFIX,
 };

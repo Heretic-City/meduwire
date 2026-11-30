@@ -1,0 +1,297 @@
+/**
+ * MeduWire Embeddable Website Channel Widget (<meduwire-channel>)
+ * By Heretic City (Pixelwalkers LLC)
+ *
+ * Usage:
+ *   <script src="https://meduwire.com/embed.js" data-room="town-square" data-mode="public"></script>
+ * or:
+ *   <meduwire-channel room="town-square" mode="public" tier="free" relay="wss://relay.meduwire.com"></meduwire-channel>
+ */
+(function () {
+  const DEFAULT_RELAY = "wss://relay.meduwire.com";
+  const DEFAULT_APP_URL = "https://meduwire.com/#download";
+
+  function getOrCreateSessionId() {
+    try {
+      let id = sessionStorage.getItem("meduwire_embed_id");
+      if (!id) {
+        const bytes = new Uint8Array(6);
+        crypto.getRandomValues(bytes);
+        id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        sessionStorage.setItem("meduwire_embed_id", id);
+      }
+      return id;
+    } catch (_) {
+      return "guest";
+    }
+  }
+
+  class MeduWireChannel extends HTMLElement {
+    static get observedAttributes() {
+      return ["room", "mode", "tier", "relay", "wasm-url"];
+    }
+
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" });
+      this._client = null;
+      this._roomIdHex = null;
+      this._pollTimer = null;
+      this._lastSentAt = 0;
+      this._sessionId = getOrCreateSessionId();
+    }
+
+    connectedCallback() {
+      this.render();
+      this.bootWasmClient();
+    }
+
+    disconnectedCallback() {
+      if (this._pollTimer) clearInterval(this._pollTimer);
+    }
+
+    get roomName() {
+      return this.getAttribute("room") || "town-square";
+    }
+    get mode() {
+      return (this.getAttribute("mode") || "public").toLowerCase();
+    }
+    get tier() {
+      return (this.getAttribute("tier") || "free").toLowerCase();
+    }
+    get relayUrl() {
+      return this.getAttribute("relay") || DEFAULT_RELAY;
+    }
+    get wasmUrl() {
+      return this.getAttribute("wasm-url") || "";
+    }
+
+    render() {
+      const modeBadge =
+        this.mode === "gated"
+          ? `Private / Token-Gated (${this.tier})`
+          : "Public Signed Channel";
+
+      this.shadowRoot.innerHTML = `
+        <style>
+          :host {
+            display: block;
+            font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+            color: #e6edf3;
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 10px;
+            overflow: hidden;
+            max-width: 460px;
+          }
+          .hdr {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 10px 14px;
+            background: #161b22;
+            border-bottom: 1px solid #30363d;
+          }
+          .title { font-weight: 700; font-size: 14px; }
+          .sub { font-size: 11px; color: #8b949e; margin-top: 2px; }
+          .badge {
+            font-size: 11px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: ${this.mode === "gated" ? "#3b2300" : "#0e2f1d"};
+            color: ${this.mode === "gated" ? "#f0a830" : "#3fb950"};
+            border: 1px solid ${this.mode === "gated" ? "#6e4300" : "#1f6f3d"};
+          }
+          .log {
+            height: 240px;
+            overflow-y: auto;
+            padding: 10px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            font-size: 13px;
+          }
+          .msg {
+            background: #161b22;
+            padding: 7px 10px;
+            border-radius: 8px;
+            border: 1px solid #21262d;
+          }
+          .msg.me { background: #1d3557; border-color: #2c4c7c; align-self: flex-end; }
+          .meta { font-size: 10px; color: #8b949e; margin-bottom: 2px; }
+          .compose {
+            display: flex;
+            gap: 6px;
+            padding: 10px;
+            border-top: 1px solid #30363d;
+            background: #161b22;
+          }
+          input {
+            flex: 1;
+            background: #0d1117;
+            color: #e6edf3;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            padding: 7px 10px;
+            font-size: 13px;
+          }
+          button {
+            background: #238636;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            padding: 7px 12px;
+            font-weight: 600;
+            cursor: pointer;
+          }
+          .ftr {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 6px 14px;
+            background: #0b0f14;
+            border-top: 1px solid #21262d;
+            font-size: 11px;
+            color: #8b949e;
+          }
+          .handoff {
+            color: #58a6ff;
+            text-decoration: none;
+            font-weight: 600;
+          }
+        </style>
+        <div class="hdr">
+          <div>
+            <div class="title"># ${this.escape(this.roomName)}</div>
+            <div class="sub" id="status">Ephemeral session (${this._sessionId}) · Connecting...</div>
+          </div>
+          <span class="badge">${this.escape(modeBadge)}</span>
+        </div>
+        <div class="log" id="log"></div>
+        <div class="compose">
+          <input id="input" type="text" placeholder="Message #${this.escape(this.roomName)} (PQ E2EE)..." />
+          <button id="send">Send</button>
+        </div>
+        <div class="ftr">
+          <span>Powered by MeduWire (Sender Keys E2EE)</span>
+          <a class="handoff" id="handoff" href="${DEFAULT_APP_URL}" target="_blank" rel="noopener">
+            Continue in MeduWire App →
+          </a>
+        </div>
+      `;
+
+      const input = this.shadowRoot.getElementById("input");
+      const sendBtn = this.shadowRoot.getElementById("send");
+      const submit = () => {
+        const text = (input.value || "").trim();
+        if (!text) return;
+        const now = Date.now();
+        if (now - this._lastSentAt < 1200) {
+          this.appendSystem("Slow down — spam cooldown (1.2s).");
+          return;
+        }
+        this._lastSentAt = now;
+        input.value = "";
+        this.sendMessage(text);
+      };
+      sendBtn.addEventListener("click", submit);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") submit();
+      });
+    }
+
+    async bootWasmClient() {
+      const statusEl = this.shadowRoot.getElementById("status");
+      if (!this.wasmUrl) {
+        statusEl.textContent = `Session ${this._sessionId} · Ready (attach wasm-url for live relay)`;
+        return;
+      }
+      try {
+        const wasm = await import(this.wasmUrl);
+        if (wasm.default) await wasm.default();
+        this._client = new wasm.WasmMeduWireClient(Math.floor(Date.now() / 1000));
+        this._client.connect(this.relayUrl);
+        statusEl.textContent = `Session ${this._sessionId} · Connected (${this.relayUrl})`;
+
+        this._pollTimer = setInterval(() => {
+          if (!this._client) return;
+          while (true) {
+            const raw = this._client.poll_event_json();
+            if (!raw) break;
+            const ev = JSON.parse(raw);
+            if (ev.type === "connected" && !this._roomIdHex) {
+              this._roomIdHex = this._client.join_room(
+                this.roomName,
+                this.tier,
+                false,
+                window.location.origin,
+                null
+              );
+            } else if (ev.type === "room_message") {
+              this.appendMessage(ev.sender_hex.slice(0, 10), ev.plaintext, false);
+            } else if (ev.type === "error") {
+              this.appendSystem(ev.message);
+            }
+          }
+        }, 120);
+      } catch (err) {
+        statusEl.textContent = `WASM load error: ${err}`;
+      }
+    }
+
+    sendMessage(text) {
+      this.appendMessage("You", text, true);
+      if (this._client && this._roomIdHex) {
+        try {
+          this._client.send_room_text(this._roomIdHex, text);
+        } catch (err) {
+          this.appendSystem(`Send failed: ${err}`);
+        }
+      }
+    }
+
+    appendMessage(sender, text, isMe) {
+      const log = this.shadowRoot.getElementById("log");
+      const div = document.createElement("div");
+      div.className = isMe ? "msg me" : "msg";
+      div.innerHTML = `<div class="meta">${this.escape(sender)}</div><div>${this.escape(text)}</div>`;
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    appendSystem(text) {
+      this.appendMessage("System", text, false);
+    }
+
+    escape(s) {
+      return String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+  }
+
+  if (!customElements.get("meduwire-channel")) {
+    customElements.define("meduwire-channel", MeduWireChannel);
+  }
+
+  // Auto-mount if loaded via <script src=".../embed.js" data-room="...">
+  const scriptEl = document.currentScript;
+  if (scriptEl && scriptEl.dataset && scriptEl.dataset.room) {
+    const mount = () => {
+      const el = document.createElement("meduwire-channel");
+      el.setAttribute("room", scriptEl.dataset.room);
+      if (scriptEl.dataset.mode) el.setAttribute("mode", scriptEl.dataset.mode);
+      if (scriptEl.dataset.tier) el.setAttribute("tier", scriptEl.dataset.tier);
+      if (scriptEl.dataset.relay) el.setAttribute("relay", scriptEl.dataset.relay);
+      if (scriptEl.dataset.wasmUrl) el.setAttribute("wasm-url", scriptEl.dataset.wasmUrl);
+      scriptEl.parentNode.insertBefore(el, scriptEl.nextSibling);
+    };
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", mount);
+    } else {
+      mount();
+    }
+  }
+})();

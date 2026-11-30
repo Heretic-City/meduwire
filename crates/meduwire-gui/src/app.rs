@@ -66,6 +66,11 @@ enum UiEvent {
     },
     ContactAdded(ContactEntry),
     ContactRemoved([u8; 32]),
+    ContactBlocked([u8; 32]),
+    BlockedContactsLoaded(Vec<ContactEntry>),
+    ContactUnblocked(ContactEntry),
+    DeliveryBlocked([u8; 32]),
+    AcceptUnknownLoaded(bool),
     MessagesLoaded(Vec<MessageEntry>),
     BackupExported(String),
     UpdateStatus(String),
@@ -80,6 +85,7 @@ enum UiEvent {
         timestamp: u64,
     },
     HostedRoomsLoaded(Vec<meduwire_crypto::RoomDirectoryEntry>),
+    MediaSaved(String),
     LoggedOut,
 }
 
@@ -111,6 +117,21 @@ enum BackendCmd {
         alias: String,
     },
     RemoveContact([u8; 32]),
+    SaveUnknownContact {
+        routing_id: [u8; 32],
+        alias: String,
+    },
+    BlockContact([u8; 32]),
+    UnblockContact([u8; 32]),
+    SetAcceptUnknown(bool),
+    SendEncryptedFile {
+        target: [u8; 32],
+        is_room: bool,
+        file_path: String,
+        put_url: String,
+        get_url: String,
+    },
+    DownloadMedia(meduwire_crypto::MediaEnvelope),
     SelectContact([u8; 32]),
     SendMessage {
         recipient: [u8; 32],
@@ -156,8 +177,9 @@ pub struct MeduWireApp {
     relay_url: String,
     invite_uri: String,
     routing_id_hex: String,
-    invite_copied: bool,
+    invite_copied_at: Option<std::time::Instant>,
     contacts: Vec<ContactEntry>,
+    blocked_contacts: Vec<ContactEntry>,
     selected_contact: Option<usize>,
     rooms: Vec<RoomEntry>,
     selected_room: Option<usize>,
@@ -167,6 +189,8 @@ pub struct MeduWireApp {
     connection_status: ConnectionStatus,
     status_banner: Option<String>,
     burn_on_tap: bool,
+    accept_unknown: bool,
+    unknown_alias_input: String,
     font_scale: f32,
 
     // Modals
@@ -188,6 +212,10 @@ pub struct MeduWireApp {
     hosted_rooms: Vec<meduwire_crypto::RoomDirectoryEntry>,
     sidebar_tab: SidebarTab,
     last_embedded_refresh: Option<std::time::Instant>,
+    show_file_modal: bool,
+    file_path_input: String,
+    file_put_url_input: String,
+    file_get_url_input: String,
 }
 
 /// Format a UNIX timestamp (seconds) strictly in UTC (`YYYY-MM-DD HH:MM:SS UTC`).
@@ -231,6 +259,10 @@ async fn connect_and_pump(
         contacts,
     });
     let _ = ui_tx.send(UiEvent::RoomsLoaded(rooms));
+    let _ = ui_tx.send(UiEvent::BlockedContactsLoaded(
+        load_blocked_contacts_from_storage(&client.storage),
+    ));
+    let _ = ui_tx.send(UiEvent::AcceptUnknownLoaded(client.storage.get_accept_unknown()));
     let _ = ui_tx.send(UiEvent::Status(ConnectionStatus::Connecting));
     ctx.request_repaint();
 
@@ -490,6 +522,154 @@ impl MeduWireApp {
                             }
                         });
                     }
+                    BackendCmd::SaveUnknownContact { routing_id, alias } => {
+                        bg_handle.spawn(async move {
+                            let guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_ref() {
+                                match client.storage.save_contact_from_peer_cert(&routing_id, &alias) {
+                                    Ok(row) => {
+                                        let is_sn = client
+                                            .storage
+                                            .load_peer_cert(&row.routing_id)
+                                            .ok()
+                                            .flatten()
+                                            .map(|c| c.auth_type == AUTH_TYPE_STARKNET)
+                                            .unwrap_or(false);
+                                        let _ = u_tx.send(UiEvent::ContactAdded(ContactEntry {
+                                            display_name: row.display_name,
+                                            routing_id: row.routing_id,
+                                            starknet_address: row.starknet_address,
+                                            is_starknet_verified: is_sn,
+                                            unread_count: 0,
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        let _ = u_tx.send(UiEvent::Error(format!(
+                                            "Save contact failed: {e}"
+                                        )));
+                                    }
+                                }
+                                e_ctx.request_repaint();
+                            }
+                        });
+                    }
+                    BackendCmd::BlockContact(rid) => {
+                        bg_handle.spawn(async move {
+                            let guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_ref() {
+                                if let Err(e) = client.storage.block_contact(&rid) {
+                                    let _ = u_tx.send(UiEvent::Error(format!(
+                                        "Block contact failed: {e}"
+                                    )));
+                                } else {
+                                    let _ = u_tx.send(UiEvent::ContactBlocked(rid));
+                                    let _ = u_tx.send(UiEvent::BlockedContactsLoaded(
+                                        load_blocked_contacts_from_storage(&client.storage),
+                                    ));
+                                }
+                                e_ctx.request_repaint();
+                            }
+                        });
+                    }
+                    BackendCmd::UnblockContact(rid) => {
+                        bg_handle.spawn(async move {
+                            let guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_ref() {
+                                if let Err(e) = client.storage.unblock_contact(&rid) {
+                                    let _ = u_tx.send(UiEvent::Error(format!(
+                                        "Unblock contact failed: {e}"
+                                    )));
+                                } else if let Ok(Some(row)) =
+                                    client.storage.get_contact_by_routing_id(&rid)
+                                {
+                                    let _ = u_tx.send(UiEvent::ContactUnblocked(ContactEntry {
+                                        display_name: row.display_name,
+                                        routing_id: row.routing_id,
+                                        starknet_address: row.starknet_address,
+                                        is_starknet_verified: false,
+                                        unread_count: 0,
+                                    }));
+                                }
+                                e_ctx.request_repaint();
+                            }
+                        });
+                    }
+                    BackendCmd::SetAcceptUnknown(allow) => {
+                        bg_handle.spawn(async move {
+                            let guard = c_arc.lock().await;
+                            if let Some(client) = guard.as_ref() {
+                                client.set_accept_unknown(allow);
+                            }
+                        });
+                    }
+                    BackendCmd::SendEncryptedFile {
+                        target,
+                        is_room,
+                        file_path,
+                        put_url,
+                        get_url,
+                    } => {
+                        bg_handle.spawn(async move {
+                            match meduwire_cli::upload_encrypted_media(
+                                std::path::Path::new(file_path.trim()),
+                                put_url.trim(),
+                                get_url.trim(),
+                            )
+                            .await
+                            {
+                                Ok(env) => {
+                                    if let Ok(wire) = env.to_wire_text() {
+                                        let mut guard = c_arc.lock().await;
+                                        if let Some(client) = guard.as_mut() {
+                                            let res = if is_room {
+                                                client.send_room_msg(&target, &wire).await.map(|_| ())
+                                            } else {
+                                                client.send_msg(&target, &wire).await.map(|_| ())
+                                            };
+                                            match res {
+                                                Ok(()) => {
+                                                    let _ = u_tx.send(UiEvent::MediaSaved(format!(
+                                                        "Encrypted & sent '{}'",
+                                                        env.filename
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    let _ = u_tx.send(UiEvent::Error(format!(
+                                                        "Send media envelope failed: {e}"
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
+                    BackendCmd::DownloadMedia(env) => {
+                        bg_handle.spawn(async move {
+                            match meduwire_cli::download_and_decrypt_media(
+                                &env,
+                                std::path::Path::new("downloads"),
+                            )
+                            .await
+                            {
+                                Ok(path) => {
+                                    let _ = u_tx.send(UiEvent::MediaSaved(format!(
+                                        "Decrypted & saved to {}",
+                                        path.display()
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
                     BackendCmd::SelectContact(rid) => {
                         bg_handle.spawn(async move {
                             let guard = c_arc.lock().await;
@@ -726,8 +906,9 @@ impl MeduWireApp {
             relay_url: DEFAULT_RELAY_URL.to_string(),
             invite_uri: String::new(),
             routing_id_hex: String::new(),
-            invite_copied: false,
+            invite_copied_at: None,
             contacts: Vec::new(),
+            blocked_contacts: Vec::new(),
             selected_contact: None,
             rooms: Vec::new(),
             selected_room: None,
@@ -737,6 +918,8 @@ impl MeduWireApp {
             connection_status: ConnectionStatus::Disconnected,
             status_banner: None,
             burn_on_tap: false,
+            accept_unknown: true,
+            unknown_alias_input: String::new(),
             font_scale: 1.0,
             show_add_contact_modal: false,
             add_contact_input: String::new(),
@@ -756,6 +939,10 @@ impl MeduWireApp {
             hosted_rooms: Vec::new(),
             sidebar_tab: SidebarTab::Contacts,
             last_embedded_refresh: None,
+            show_file_modal: false,
+            file_path_input: String::new(),
+            file_put_url_input: String::new(),
+            file_get_url_input: String::new(),
         }
     }
 
@@ -807,12 +994,18 @@ impl MeduWireApp {
                     }
                 }
                 UiEvent::ContactAdded(entry) => {
-                    if !self.contacts.iter().any(|c| c.routing_id == entry.routing_id) {
+                    if let Some(existing) =
+                        self.contacts.iter_mut().find(|c| c.routing_id == entry.routing_id)
+                    {
+                        existing.display_name = entry.display_name;
+                        existing.starknet_address = entry.starknet_address;
+                        existing.is_starknet_verified = entry.is_starknet_verified;
+                    } else {
                         self.contacts.push(entry);
                     }
                     self.show_add_contact_modal = false;
                 }
-                UiEvent::ContactRemoved(rid) => {
+                UiEvent::ContactRemoved(rid) | UiEvent::ContactBlocked(rid) => {
                     if let Some(idx) = self.contacts.iter().position(|c| c.routing_id == rid) {
                         self.contacts.remove(idx);
                         if self.selected_contact == Some(idx) {
@@ -824,6 +1017,34 @@ impl MeduWireApp {
                             }
                         }
                     }
+                }
+                UiEvent::AcceptUnknownLoaded(allow) => {
+                    self.accept_unknown = allow;
+                }
+                UiEvent::MediaSaved(msg) => {
+                    self.status_banner = Some(msg);
+                    self.show_file_modal = false;
+                }
+                UiEvent::BlockedContactsLoaded(list) => {
+                    self.blocked_contacts = list;
+                }
+                UiEvent::ContactUnblocked(entry) => {
+                    self.blocked_contacts.retain(|c| c.routing_id != entry.routing_id);
+                    if !self.contacts.iter().any(|c| c.routing_id == entry.routing_id) {
+                        self.contacts.push(entry);
+                    }
+                }
+                UiEvent::DeliveryBlocked(peer) => {
+                    let peer_hex = hex::encode(peer);
+                    let name = self
+                        .contacts
+                        .iter()
+                        .find(|c| c.routing_id == peer)
+                        .map(|c| c.display_name.as_str())
+                        .unwrap_or(&peer_hex[..12]);
+                    self.status_banner = Some(format!(
+                        "Message not delivered: {name} has blocked you."
+                    ));
                 }
                 UiEvent::MessagesLoaded(msgs) => {
                     self.messages = msgs;
@@ -892,6 +1113,7 @@ impl MeduWireApp {
                     self.selected_contact = None;
                     self.selected_room = None;
                     self.contacts.clear();
+                    self.blocked_contacts.clear();
                     self.rooms.clear();
                     self.messages.clear();
                     self.invite_uri.clear();
@@ -1084,7 +1306,16 @@ impl MeduWireApp {
 
                 ui.add_space(4.0);
                 if !self.invite_uri.is_empty() {
-                    let btn_label = if self.invite_copied {
+                    let copied_active = self
+                        .invite_copied_at
+                        .map(|t| t.elapsed() < std::time::Duration::from_secs(3))
+                        .unwrap_or(false);
+                    if copied_active {
+                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    } else {
+                        self.invite_copied_at = None;
+                    }
+                    let btn_label = if copied_active {
                         "✓ Invite Link Copied"
                     } else {
                         "Copy Invite Link"
@@ -1094,7 +1325,7 @@ impl MeduWireApp {
                         .clicked()
                     {
                         ui.output_mut(|o| o.copied_text = self.invite_uri.clone());
-                        self.invite_copied = true;
+                        self.invite_copied_at = Some(std::time::Instant::now());
                     }
                 }
                 ui.separator();
@@ -1424,10 +1655,25 @@ impl MeduWireApp {
                                                     .strong()
                                                     .color(egui::Color32::from_rgb(175, 200, 235)),
                                             );
-                                            ui.label(
-                                                egui::RichText::new(&msg.text)
-                                                    .color(egui::Color32::WHITE),
-                                            );
+                                            if let Some(env) = meduwire_crypto::MediaEnvelope::from_wire_text(&msg.text) {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "📎 {} ({} B)",
+                                                            env.filename, env.byte_len
+                                                        ))
+                                                        .color(egui::Color32::WHITE),
+                                                    );
+                                                    if ui.small_button("Download & Decrypt").clicked() {
+                                                        let _ = self.cmd_tx.send(BackendCmd::DownloadMedia(env));
+                                                    }
+                                                });
+                                            } else {
+                                                ui.label(
+                                                    egui::RichText::new(&msg.text)
+                                                        .color(egui::Color32::WHITE),
+                                                );
+                                            }
                                             ui.label(
                                                 egui::RichText::new(format_utc_timestamp(msg.timestamp_unix))
                                                     .small()
@@ -1499,10 +1745,42 @@ impl MeduWireApp {
                             ui.label(egui::RichText::new(badge).small().weak());
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(
+                                    egui::RichText::new("Block")
+                                        .color(egui::Color32::from_rgb(220, 80, 80)),
+                                )
+                                .on_hover_text("Block sender and purge session")
+                                .clicked()
+                            {
+                                let _ = self.cmd_tx.send(BackendCmd::BlockContact(contact.routing_id));
+                            }
                             ui.checkbox(&mut self.burn_on_tap, "Burn on Tap")
                                 .on_hover_text("When enabled, clicking a message deletes it locally");
                         });
                     });
+                    if contact.starknet_address.is_empty() || contact.display_name.starts_with("Peer ") {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Not in contacts:")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(235, 180, 40)),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.unknown_alias_input)
+                                    .hint_text("Enter name to save...")
+                                    .desired_width(150.0),
+                            );
+                            if ui.small_button("Save Contact").clicked() {
+                                let alias = self.unknown_alias_input.clone();
+                                self.unknown_alias_input.clear();
+                                let _ = self.cmd_tx.send(BackendCmd::SaveUnknownContact {
+                                    routing_id: contact.routing_id,
+                                    alias,
+                                });
+                            }
+                        });
+                    }
                     ui.separator();
 
                     let available = ui.available_size();
@@ -1550,9 +1828,24 @@ impl MeduWireApp {
                                                     .small()
                                                     .color(text_color.linear_multiply(0.75)),
                                                 );
-                                                ui.label(
-                                                    egui::RichText::new(&msg.text).color(text_color),
-                                                );
+                        if let Some(env) = meduwire_crypto::MediaEnvelope::from_wire_text(&msg.text) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "📎 {} ({} B)",
+                                        env.filename, env.byte_len
+                                    ))
+                                    .color(text_color),
+                                );
+                                if ui.small_button("Download & Decrypt").clicked() {
+                                    let _ = self.cmd_tx.send(BackendCmd::DownloadMedia(env));
+                                }
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new(&msg.text).color(text_color),
+                            );
+                        }
                                             });
                                         })
                                         .response
@@ -1574,12 +1867,19 @@ impl MeduWireApp {
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        let text_width = (ui.available_width() - 75.0).max(100.0);
+                        let text_width = (ui.available_width() - 115.0).max(100.0);
                         ui.add_sized(
                             [text_width, input_height],
                             egui::TextEdit::multiline(&mut self.compose_text)
                                 .hint_text("Type an encrypted message..."),
                         );
+                        if ui
+                            .add_sized([34.0, input_height], egui::Button::new("📎"))
+                            .on_hover_text("Send Encrypted File (Cloudflare R2)")
+                            .clicked()
+                        {
+                            self.show_file_modal = true;
+                        }
                         let can_send = !self.compose_text.trim().is_empty()
                             && self.connection_status == ConnectionStatus::Connected;
                         if ui
@@ -1703,6 +2003,48 @@ impl MeduWireApp {
                     });
                     if let Some(status) = &self.update_status_text {
                         ui.label(egui::RichText::new(status).small());
+                    }
+
+                    ui.separator();
+                    if ui
+                        .checkbox(
+                            &mut self.accept_unknown,
+                            "Accept messages from anyone (unknown senders)",
+                        )
+                        .changed()
+                    {
+                        let _ = self
+                            .cmd_tx
+                            .send(BackendCmd::SetAcceptUnknown(self.accept_unknown));
+                    }
+
+                    ui.separator();
+                    ui.label(egui::RichText::new("Blocked Contacts").strong());
+                    if self.blocked_contacts.is_empty() {
+                        ui.label(egui::RichText::new("No blocked contacts.").small().weak());
+                    } else {
+                        let blocked_list = self.blocked_contacts.clone();
+                        egui::ScrollArea::vertical()
+                            .id_source("blocked_contacts_scroll")
+                            .max_height(100.0)
+                            .show(ui, |ui| {
+                                for b in blocked_list {
+                                    ui.horizontal(|ui| {
+                                        let rid_hex = hex::encode(b.routing_id);
+                                        ui.label(format!("{} ({})", b.display_name, &rid_hex[..10]));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Unblock").clicked() {
+                                                    let _ = self.cmd_tx.send(
+                                                        BackendCmd::UnblockContact(b.routing_id),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
                     }
 
                     ui.separator();
@@ -1864,6 +2206,70 @@ impl MeduWireApp {
                 self.show_room_modal = false;
             }
         }
+
+        if self.show_file_modal {
+            let mut open = true;
+            egui::Window::new("Send Encrypted File (Cloudflare R2)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label("Local File Path:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.file_path_input)
+                            .hint_text("C:\\path\\to\\image.png")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("R2 Presigned PUT URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.file_put_url_input)
+                            .hint_text("https://...r2.cloudflarestorage.com/...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("Public / Presigned GET URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.file_get_url_input)
+                            .hint_text("https://r2.meduwire.com/...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Encrypt & Send").clicked() {
+                            if let Some(r_idx) = self.selected_room {
+                                if let Some(room) = self.rooms.get(r_idx) {
+                                    let _ = self.cmd_tx.send(BackendCmd::SendEncryptedFile {
+                                        target: room.room_id,
+                                        is_room: true,
+                                        file_path: self.file_path_input.clone(),
+                                        put_url: self.file_put_url_input.clone(),
+                                        get_url: self.file_get_url_input.clone(),
+                                    });
+                                }
+                            } else if let Some(c_idx) = self.selected_contact {
+                                if let Some(c) = self.contacts.get(c_idx) {
+                                    let _ = self.cmd_tx.send(BackendCmd::SendEncryptedFile {
+                                        target: c.routing_id,
+                                        is_room: false,
+                                        file_path: self.file_path_input.clone(),
+                                        put_url: self.file_put_url_input.clone(),
+                                        get_url: self.file_get_url_input.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_file_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_file_modal = false;
+            }
+        }
     }
 }
 
@@ -1938,6 +2344,7 @@ fn load_and_send_messages(
 fn load_contacts_from_storage(storage: &Storage) -> Vec<ContactEntry> {
     let rows = storage.list_contacts().unwrap_or_default();
     rows.into_iter()
+        .filter(|r| !r.blocked)
         .map(|r| {
             let is_sn = storage
                 .load_peer_cert(&r.routing_id)
@@ -1952,6 +2359,21 @@ fn load_contacts_from_storage(storage: &Storage) -> Vec<ContactEntry> {
                 is_starknet_verified: is_sn,
                 unread_count: 0,
             }
+        })
+        .collect()
+}
+
+fn load_blocked_contacts_from_storage(storage: &Storage) -> Vec<ContactEntry> {
+    storage
+        .list_blocked_contacts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| ContactEntry {
+            display_name: r.display_name,
+            routing_id: r.routing_id,
+            starknet_address: r.starknet_address,
+            is_starknet_verified: false,
+            unread_count: 0,
         })
         .collect()
 }
@@ -2012,6 +2434,9 @@ async fn forward_client_events(
             }
             ClientEvent::HostedRoomsListed(list) => {
                 let _ = ui_tx.send(UiEvent::HostedRoomsLoaded(list));
+            }
+            ClientEvent::DeliveryBlocked { peer } => {
+                let _ = ui_tx.send(UiEvent::DeliveryBlocked(peer));
             }
             _ => {}
         }

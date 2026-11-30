@@ -15,9 +15,9 @@ use meduwire_crypto::{
     RoomMetadata, RoomRole, RoomTier, StarknetRpcVerifier, DEFAULT_STARKNET_RPC_URL,
 };
 use meduwire_protocol::{
-    Frame, MSG_AUTH_RESPONSE, MSG_CERT_EXCHANGE, MSG_DELIVERY_ACK, MSG_DIRECT_MSG,
-    MSG_REVOKE_BELOW, MSG_ROOM_ADMIN, MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST, MSG_ROOM_LEAVE,
-    MSG_ROOM_LIST, MSG_ROOM_MSG,
+    Frame, MSG_AUTH_RESPONSE, MSG_BLOCKED_NOTICE, MSG_CERT_EXCHANGE, MSG_DELIVERY_ACK,
+    MSG_DIRECT_MSG, MSG_REVOKE_BELOW, MSG_ROOM_ADMIN, MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST,
+    MSG_ROOM_LEAVE, MSG_ROOM_LIST, MSG_ROOM_MSG,
 };
 
 /// Configuration for the relay server
@@ -920,6 +920,13 @@ impl RelayServer {
                     if let Ok(json_bytes) = serde_json::to_vec(&directory) {
                         let resp = Frame::new_room_list([0u8; 32], routing_id, json_bytes);
                         let _ = tx.send(resp.to_bytes());
+                    }
+                }
+                MSG_BLOCKED_NOTICE => {
+                    let target = frame.recipient_routing_id;
+                    let conns = self.connections.read().await;
+                    if let Some(target_tx) = conns.get(&target) {
+                        let _ = target_tx.send(frame.to_bytes());
                     }
                 }
                 MSG_ROOM_MSG => {

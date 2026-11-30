@@ -13,8 +13,9 @@ use meduwire_crypto::{
     SessionSetup, AUTH_TYPE_LOCAL, AUTH_TYPE_STARKNET, SN_MAIN,
 };
 use meduwire_protocol::{
-    Frame, FRAME_VERSION, MSG_AUTH_CHALLENGE, MSG_DELIVERY_ACK, MSG_DIRECT_MSG, MSG_REVOKE_BELOW,
-    MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST, MSG_ROOM_LIST, MSG_ROOM_MSG,
+    Frame, FRAME_VERSION, MSG_AUTH_CHALLENGE, MSG_BLOCKED_NOTICE, MSG_DELIVERY_ACK,
+    MSG_DIRECT_MSG, MSG_REVOKE_BELOW, MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST, MSG_ROOM_LIST,
+    MSG_ROOM_MSG,
 };
 use meduwire_storage::{ContactRow, RoomRow, Storage};
 
@@ -51,6 +52,9 @@ pub enum ClientEvent {
         timestamp: u64,
     },
     HostedRoomsListed(Vec<RoomDirectoryEntry>),
+    DeliveryBlocked {
+        peer: [u8; 32],
+    },
 }
 
 pub struct MessengerClient {
@@ -67,6 +71,7 @@ pub struct MessengerClient {
     pub event_rx: Option<mpsc::UnboundedReceiver<ClientEvent>>,
     event_tx: mpsc::UnboundedSender<ClientEvent>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    pub accept_unknown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn parse_hex_32(hex_str: &str) -> Result<[u8; 32], Box<dyn std::error::Error + Send + Sync>> {
@@ -145,6 +150,7 @@ impl MessengerClient {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
+        let accept_unknown = Arc::new(std::sync::atomic::AtomicBool::new(storage.get_accept_unknown()));
         Ok(Self {
             storage,
             keys,
@@ -159,6 +165,7 @@ impl MessengerClient {
             event_rx: Some(event_rx),
             event_tx,
             shutdown_tx: None,
+            accept_unknown,
         })
     }
 
@@ -222,6 +229,7 @@ impl MessengerClient {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
+        let accept_unknown = Arc::new(std::sync::atomic::AtomicBool::new(storage.get_accept_unknown()));
         Ok(Self {
             storage,
             keys,
@@ -236,6 +244,7 @@ impl MessengerClient {
             event_rx: Some(event_rx),
             event_tx,
             shutdown_tx: None,
+            accept_unknown,
         })
     }
 
@@ -298,6 +307,7 @@ impl MessengerClient {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
+        let accept_unknown = Arc::new(std::sync::atomic::AtomicBool::new(storage.get_accept_unknown()));
         Ok(Self {
             storage,
             keys,
@@ -312,6 +322,7 @@ impl MessengerClient {
             event_rx: Some(event_rx),
             event_tx,
             shutdown_tx: None,
+            accept_unknown,
         })
     }
 
@@ -375,6 +386,7 @@ impl MessengerClient {
         let our_pq_dk = self.keys.pq_dk.clone();
         let event_tx = self.event_tx.clone();
         let outgoing_tx = tx.clone();
+        let accept_unknown = Arc::clone(&self.accept_unknown);
 
         tokio::spawn(async move {
             let mut disconnect_reason = "connection closed".to_string();
@@ -408,6 +420,13 @@ impl MessengerClient {
                             MSG_DIRECT_MSG => {
                                 let peer_id = frame.sender_routing_id;
                                 if storage.is_blocked(&peer_id).unwrap_or(false) {
+                                    let notice = Frame::new_blocked_notice(our_routing_id, peer_id);
+                                    let _ = outgoing_tx.send(notice.to_bytes());
+                                    continue;
+                                }
+                                if !accept_unknown.load(std::sync::atomic::Ordering::Relaxed)
+                                    && storage.get_contact_by_routing_id(&peer_id).ok().flatten().is_none()
+                                {
                                     continue;
                                 }
 
@@ -631,6 +650,11 @@ impl MessengerClient {
                                 if let Ok(entries) = serde_json::from_slice::<Vec<RoomDirectoryEntry>>(&frame.ciphertext) {
                                     let _ = event_tx.send(ClientEvent::HostedRoomsListed(entries));
                                 }
+                            }
+                            MSG_BLOCKED_NOTICE => {
+                                let _ = event_tx.send(ClientEvent::DeliveryBlocked {
+                                    peer: frame.sender_routing_id,
+                                });
                             }
                             _ => {}
                         }
@@ -933,6 +957,12 @@ impl MessengerClient {
         } else {
             Err("Not connected to relay".into())
         }
+    }
+
+    pub fn set_accept_unknown(&self, allow: bool) {
+        self.accept_unknown
+            .store(allow, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.storage.set_accept_unknown(allow);
     }
 
     pub fn disconnect(&mut self) {

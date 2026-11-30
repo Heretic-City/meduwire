@@ -286,6 +286,64 @@ impl WasmMeduWireClient {
         Frame::new_room_list(rid, [0u8; 32], Vec::new()).to_bytes()
     }
 
+    /// Build frames to create or join an embedded/hosted room. Returns `room_id_hex`.
+    /// On `wasm32`, also transmits the frames immediately over `self.ws` if connected.
+    pub fn join_room(
+        &self,
+        name: &str,
+        tier_str: &str,
+        hosted: bool,
+        embed_origin: Option<String>,
+        existing_room_id_hex: Option<String>,
+    ) -> String {
+        let tier = match tier_str {
+            "paid" => RoomTier::Paid,
+            "nft_gated" | "nft" => RoomTier::NftGated,
+            "admin" => RoomTier::Admin,
+            _ => RoomTier::Free,
+        };
+        let existing_id = existing_room_id_hex.and_then(|h| {
+            let bytes = hex::decode(h.trim()).ok()?;
+            <[u8; 32]>::try_from(bytes).ok()
+        });
+        let (room_id, frames) = self.core.borrow_mut().build_create_or_join_frames(
+            name,
+            tier,
+            hosted,
+            embed_origin,
+            existing_id,
+        );
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ws) = &self.ws {
+            for f in frames {
+                let _ = ws.send_with_u8_array(&f);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = frames;
+        hex::encode(room_id)
+    }
+
+    pub fn send_room_text(&self, room_id_hex: &str, text: &str) -> Result<(), JsValue> {
+        let bytes = hex::decode(room_id_hex.trim())
+            .map_err(|e| JsValue::from_str(&format!("invalid room_id hex: {e}")))?;
+        let room_id: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| JsValue::from_str("room_id must be 32 bytes"))?;
+        let frame = self
+            .core
+            .borrow_mut()
+            .build_room_msg_frame(room_id, text)
+            .map_err(|e| JsValue::from_str(&e))?;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ws) = &self.ws {
+            ws.send_with_u8_array(&frame)?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = frame;
+        Ok(())
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn connect(&mut self, relay_url: &str) -> Result<(), JsValue> {
         use wasm_bindgen::JsCast;

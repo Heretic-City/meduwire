@@ -39,6 +39,8 @@ pub const MSG_ROOM_KEY_DIST: u8 = 0x0A;
 pub const MSG_ROOM_ADMIN: u8 = 0x0B;
 /// Frame type: query or return public/hosted room directory (`Vec<RoomDirectoryEntry>`).
 pub const MSG_ROOM_LIST: u8 = 0x0C;
+/// Frame type: recipient-initiated notice that sender is blocked.
+pub const MSG_BLOCKED_NOTICE: u8 = 0x0D;
 
 /// Current wire-format version.
 pub const FRAME_VERSION: u8 = 0x01;
@@ -129,6 +131,7 @@ fn is_valid_msg_type(t: u8) -> bool {
             | MSG_ROOM_KEY_DIST
             | MSG_ROOM_ADMIN
             | MSG_ROOM_LIST
+            | MSG_BLOCKED_NOTICE
     )
 }
 
@@ -399,6 +402,19 @@ impl Frame {
             counter: 0,
             nonce: [0u8; 24],
             ciphertext: payload,
+        }
+    }
+
+    /// Build a `MSG_BLOCKED_NOTICE` frame (`recipient_routing_id` = blocked sender).
+    pub fn new_blocked_notice(sender_routing_id: [u8; 32], recipient_routing_id: [u8; 32]) -> Self {
+        Frame {
+            version: FRAME_VERSION,
+            msg_type: MSG_BLOCKED_NOTICE,
+            sender_routing_id,
+            recipient_routing_id,
+            counter: 0,
+            nonce: [0u8; 24],
+            ciphertext: Vec::new(),
         }
     }
 }

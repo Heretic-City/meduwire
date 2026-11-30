@@ -246,6 +246,12 @@ impl Storage {
                 timestamp INTEGER NOT NULL,
                 counter INTEGER NOT NULL
             );
+
+            -- App Preferences
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             "#,
         )?;
 
@@ -671,11 +677,23 @@ impl Storage {
     }
 
     pub fn block_contact(&self, routing_id: &[u8; 32]) -> Result<(), StorageError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE contacts SET blocked = 1 WHERE routing_id = ?1",
             params![&routing_id[..]],
         )?;
+        if updated == 0 {
+            let fallback_addr = format!("blocked-{}", hex::encode(routing_id));
+            let display = format!("Blocked {}", &hex::encode(routing_id)[..8]);
+            conn.execute(
+                "INSERT OR REPLACE INTO contacts (starknet_address, routing_id, display_name, blocked, added_at) VALUES (?1, ?2, ?3, 1, ?4)",
+                params![fallback_addr, &routing_id[..], display, now as i64],
+            )?;
+        }
         conn.execute(
             "DELETE FROM peer_certs WHERE routing_id = ?1",
             params![&routing_id[..]],
@@ -683,6 +701,48 @@ impl Storage {
         conn.execute(
             "DELETE FROM ratchet_state WHERE peer_routing_id = ?1",
             params![&routing_id[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_contact_from_peer_cert(
+        &self,
+        routing_id: &[u8; 32],
+        display_name: &str,
+    ) -> Result<ContactRow, StorageError> {
+        let addr = if let Some(cert) = self.load_peer_cert(routing_id)? {
+            format!("0x{}", hex::encode(cert.starknet_address))
+        } else {
+            format!("0x{}", hex::encode(routing_id))
+        };
+        let clean_name = if display_name.trim().is_empty() {
+            format!("Peer {}", &hex::encode(routing_id)[..8])
+        } else {
+            display_name.trim().to_string()
+        };
+        self.save_contact(&addr, routing_id, &clean_name)?;
+        self.get_contact_by_routing_id(routing_id)?
+            .ok_or_else(|| StorageError::KeyReconstruction("failed to load saved contact".into()))
+    }
+
+    pub fn get_accept_unknown(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'accept_unknown'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        val.map(|v| v != "0" && v != "false").unwrap_or(true)
+    }
+
+    pub fn set_accept_unknown(&self, allow: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('accept_unknown', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if allow { "1" } else { "0" }],
         )?;
         Ok(())
     }
@@ -696,6 +756,23 @@ impl Storage {
             .query_row(params![&routing_id[..]], |r| r.get(0))
             .optional()?;
         Ok(blocked.map(|b| b != 0).unwrap_or(false))
+    }
+
+    pub fn unblock_contact(&self, routing_id: &[u8; 32]) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE contacts SET blocked = 0 WHERE routing_id = ?1",
+            params![&routing_id[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_blocked_contacts(&self) -> Result<Vec<ContactRow>, StorageError> {
+        Ok(self
+            .list_contacts()?
+            .into_iter()
+            .filter(|c| c.blocked)
+            .collect())
     }
 
     pub fn delete_contact(&self, routing_id: &[u8; 32]) -> Result<(), StorageError> {
@@ -900,6 +977,7 @@ impl Storage {
             DELETE FROM rooms;
             DELETE FROM room_sender_keys;
             DELETE FROM room_messages;
+            DELETE FROM app_settings;
             "#,
         )?;
         Ok(())
