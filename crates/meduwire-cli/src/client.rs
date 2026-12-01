@@ -855,8 +855,16 @@ impl MessengerClient {
         hosted: bool,
         embed_origin: Option<String>,
     ) -> Result<[u8; 32], Box<dyn std::error::Error + Send + Sync>> {
-        let room_id = existing_room_id
-            .unwrap_or_else(|| derive_room_id(&self.starknet_address, name));
+        let room_id = existing_room_id.unwrap_or_else(|| {
+            if let Some(ref origin) = embed_origin {
+                derive_room_id(
+                    &[0u8; 32],
+                    &format!("embed:{}::{}", origin.trim().to_lowercase(), name.trim()),
+                )
+            } else {
+                derive_room_id(&self.starknet_address, name)
+            }
+        });
         let my_rid = self.routing_id();
         if self.storage.load_sender_key(&room_id, &my_rid)?.is_none() {
             let sk = SenderKeyState::generate(room_id, my_rid, 1);

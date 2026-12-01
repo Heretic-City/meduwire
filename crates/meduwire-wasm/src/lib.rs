@@ -85,8 +85,16 @@ impl WasmClientCore {
         embed_origin: Option<String>,
         existing_room_id: Option<[u8; 32]>,
     ) -> ([u8; 32], Vec<Vec<u8>>) {
-        let room_id =
-            existing_room_id.unwrap_or_else(|| derive_room_id(&self.starknet_address, name));
+        let room_id = existing_room_id.unwrap_or_else(|| {
+            if let Some(ref origin) = embed_origin {
+                derive_room_id(
+                    &[0u8; 32],
+                    &format!("embed:{}::{}", origin.trim().to_lowercase(), name.trim()),
+                )
+            } else {
+                derive_room_id(&self.starknet_address, name)
+            }
+        });
         let my_rid = self.routing_id();
         self.sender_keys
             .entry((room_id, my_rid))
