@@ -4,6 +4,13 @@ use std::path::{Path, PathBuf};
 
 use meduwire_crypto::{decrypt_media, encrypt_media, MediaEnvelope};
 
+pub const DEFAULT_MEDIA_GATEWAY_URL: &str = "https://meduwire-media.meduwire.workers.dev";
+
+#[derive(serde::Deserialize)]
+struct GatewayUploadResponse {
+    get_url: String,
+}
+
 fn guess_mime(path: &Path) -> &'static str {
     match path
         .extension()
@@ -61,6 +68,60 @@ pub async fn upload_encrypted_media(
         mime_type,
         byte_len: blob.plaintext_len,
         url: download_url.to_string(),
+        sha256: blob.sha256_hex,
+        file_key_hex: hex::encode(blob.file_key),
+        nonce_hex: hex::encode(blob.nonce),
+    })
+}
+
+/// Encrypt a local file client-side (`XChaCha20-Poly1305`) and POST the opaque blob
+/// to the MeduWire Cloudflare R2 Worker gateway (`POST /v1/upload`).
+pub async fn upload_encrypted_media_via_gateway(
+    file_path: &Path,
+    gateway_url: &str,
+    upload_token: Option<&str>,
+) -> Result<MediaEnvelope, String> {
+    let raw = std::fs::read(file_path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let blob = encrypt_media(&raw).map_err(|e| format!("Encrypt failed: {e}"))?;
+    let filename = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let mime_type = guess_mime(file_path).to_string();
+
+    let endpoint = format!("{}/v1/upload", gateway_url.trim().trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .post(&endpoint)
+        .header("Content-Type", "application/octet-stream")
+        .body(blob.ciphertext);
+    if let Some(tok) = upload_token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header("X-MeduWire-Upload-Token", tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("R2 gateway upload failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("R2 gateway returned HTTP {status}: {body}"));
+    }
+    let parsed: GatewayUploadResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid R2 gateway response: {e}"))?;
+
+    Ok(MediaEnvelope {
+        filename,
+        mime_type,
+        byte_len: blob.plaintext_len,
+        url: parsed.get_url,
         sha256: blob.sha256_hex,
         file_key_hex: hex::encode(blob.file_key),
         nonce_hex: hex::encode(blob.nonce),

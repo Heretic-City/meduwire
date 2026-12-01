@@ -747,6 +747,27 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_display_name(&self) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = 'display_name'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .filter(|s: &String| !s.trim().is_empty())
+    }
+
+    pub fn set_display_name(&self, name: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('display_name', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![name.trim()],
+        )?;
+        Ok(())
+    }
+
     pub fn is_blocked(&self, routing_id: &[u8; 32]) -> Result<bool, StorageError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

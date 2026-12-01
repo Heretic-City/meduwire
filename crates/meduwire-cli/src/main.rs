@@ -445,8 +445,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     println!("[*] Accept messages from anyone: {}", if next { "ON" } else { "OFF" });
                 } else if line.starts_with("/sendfile ") {
                     let parts: Vec<&str> = line[10..].split_whitespace().collect();
-                    if parts.len() != 4 {
-                        println!("Usage: /sendfile <routing_id_or_alias> <file_path> <presigned_put_url> <download_url>");
+                    if parts.len() < 2 || parts.len() > 4 {
+                        println!("Usage: /sendfile <routing_id_or_alias> <file_path> [gateway_url | <put_url> <get_url>]");
                         continue;
                     }
                     let target_rid: Option<[u8; 32]> = if let Some(&rid) = alias_map.get(parts[0]) {
@@ -460,7 +460,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         println!("[-] Unknown routing_id or alias '{}'", parts[0]);
                         continue;
                     };
-                    match meduwire_cli::upload_encrypted_media(std::path::Path::new(parts[1]), parts[2], parts[3]).await {
+                    let upload_res = if parts.len() == 4 {
+                        meduwire_cli::upload_encrypted_media(
+                            std::path::Path::new(parts[1]),
+                            parts[2],
+                            parts[3],
+                        )
+                        .await
+                    } else {
+                        let gw = parts
+                            .get(2)
+                            .copied()
+                            .unwrap_or(meduwire_cli::DEFAULT_MEDIA_GATEWAY_URL);
+                        meduwire_cli::upload_encrypted_media_via_gateway(
+                            std::path::Path::new(parts[1]),
+                            gw,
+                            None,
+                        )
+                        .await
+                    };
+                    match upload_res {
                         Ok(env) => match env.to_wire_text() {
                             Ok(wire) => match client.send_msg(&rid, &wire).await {
                                 Ok(ctr) => println!("[--> FILE] Encrypted & sent '{}' (ctr {})", env.filename, ctr),

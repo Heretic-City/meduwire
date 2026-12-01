@@ -87,7 +87,14 @@ enum UiEvent {
         timestamp: u64,
     },
     HostedRoomsLoaded(Vec<meduwire_crypto::RoomDirectoryEntry>),
+    DisplayNameLoaded(String),
     MediaSaved(String),
+    MediaSent {
+        target: [u8; 32],
+        is_room: bool,
+        wire_text: String,
+        filename: String,
+    },
     LoggedOut,
 }
 
@@ -126,10 +133,12 @@ enum BackendCmd {
     BlockContact([u8; 32]),
     UnblockContact([u8; 32]),
     SetAcceptUnknown(bool),
+    SetDisplayName(String),
     SendEncryptedFile {
         target: [u8; 32],
         is_room: bool,
         file_path: String,
+        gateway_url: Option<String>,
         put_url: String,
         get_url: String,
     },
@@ -218,6 +227,10 @@ pub struct MeduWireApp {
     file_path_input: String,
     file_put_url_input: String,
     file_get_url_input: String,
+    media_gateway_input: String,
+    use_manual_r2_urls: bool,
+    file_error: Option<String>,
+    settings_name_input: String,
 }
 
 /// Format a UNIX timestamp (seconds) strictly in UTC (`YYYY-MM-DD HH:MM:SS UTC`).
@@ -265,6 +278,7 @@ async fn connect_and_pump(
         load_blocked_contacts_from_storage(&client.storage),
     ));
     let _ = ui_tx.send(UiEvent::AcceptUnknownLoaded(client.storage.get_accept_unknown()));
+    let _ = ui_tx.send(UiEvent::DisplayNameLoaded(client.name.clone()));
     let _ = ui_tx.send(UiEvent::Status(ConnectionStatus::Connecting));
     ctx.request_repaint();
 
@@ -310,8 +324,11 @@ impl MeduWireApp {
 
             if has_saved_account {
                 if let Ok(storage) = Storage::open(DEFAULT_DB_PATH) {
+                    let saved_name = storage
+                        .get_display_name()
+                        .unwrap_or_else(|| "Anon".to_string());
                     if let Ok(client) =
-                        MessengerClient::init_local(storage, DEFAULT_RELAY_URL, "Me")
+                        MessengerClient::init_local(storage, DEFAULT_RELAY_URL, &saved_name)
                     {
                         let c_arc = Arc::clone(&client_arc);
                         let u_tx = ui_tx.clone();
@@ -329,11 +346,15 @@ impl MeduWireApp {
                     BackendCmd::LoginExisting { relay_url } => {
                         bg_handle.spawn(async move {
                             match Storage::open(DEFAULT_DB_PATH) {
-                                Ok(storage) => match MessengerClient::init_local(
-                                    storage,
-                                    &relay_url,
-                                    "Me",
-                                ) {
+                                Ok(storage) => {
+                                    let saved_name = storage
+                                        .get_display_name()
+                                        .unwrap_or_else(|| "Anon".to_string());
+                                    match MessengerClient::init_local(
+                                        storage,
+                                        &relay_url,
+                                        &saved_name,
+                                    ) {
                                     Ok(client) => {
                                         connect_and_pump(client, c_arc, u_tx, e_ctx).await;
                                     }
@@ -341,7 +362,8 @@ impl MeduWireApp {
                                         let _ = u_tx.send(UiEvent::Error(e.to_string()));
                                         e_ctx.request_repaint();
                                     }
-                                },
+                                    }
+                                }
                                 Err(e) => {
                                     let _ = u_tx.send(UiEvent::Error(e.to_string()));
                                     e_ctx.request_repaint();
@@ -357,6 +379,7 @@ impl MeduWireApp {
                             match Storage::open(DEFAULT_DB_PATH) {
                                 Ok(storage) => {
                                     let _ = storage.reset_all();
+                                    let _ = storage.set_display_name(&display_name);
                                     match MessengerClient::init_local(
                                         storage,
                                         &relay_url,
@@ -429,7 +452,10 @@ impl MeduWireApp {
                                         e_ctx.request_repaint();
                                         return;
                                     }
-                                    match MessengerClient::init_local(storage, &relay_url, "Me") {
+                                    let saved_name = storage
+                                        .get_display_name()
+                                        .unwrap_or_else(|| "Anon".to_string());
+                                    match MessengerClient::init_local(storage, &relay_url, &saved_name) {
                                         Ok(client) => {
                                             connect_and_pump(client, c_arc, u_tx, e_ctx).await;
                                         }
@@ -604,21 +630,45 @@ impl MeduWireApp {
                             }
                         });
                     }
+                    BackendCmd::SetDisplayName(new_name) => {
+                        bg_handle.spawn(async move {
+                            let clean = new_name.trim().to_string();
+                            if !clean.is_empty() {
+                                let mut guard = c_arc.lock().await;
+                                if let Some(client) = guard.as_mut() {
+                                    client.name = clean.clone();
+                                    let _ = client.storage.set_display_name(&clean);
+                                    let _ = u_tx.send(UiEvent::DisplayNameLoaded(clean));
+                                    e_ctx.request_repaint();
+                                }
+                            }
+                        });
+                    }
                     BackendCmd::SendEncryptedFile {
                         target,
                         is_room,
                         file_path,
+                        gateway_url,
                         put_url,
                         get_url,
                     } => {
                         bg_handle.spawn(async move {
-                            match meduwire_cli::upload_encrypted_media(
-                                std::path::Path::new(file_path.trim()),
-                                put_url.trim(),
-                                get_url.trim(),
-                            )
-                            .await
-                            {
+                            let upload_res = if let Some(gw) = gateway_url {
+                                meduwire_cli::upload_encrypted_media_via_gateway(
+                                    std::path::Path::new(file_path.trim()),
+                                    gw.trim(),
+                                    None,
+                                )
+                                .await
+                            } else {
+                                meduwire_cli::upload_encrypted_media(
+                                    std::path::Path::new(file_path.trim()),
+                                    put_url.trim(),
+                                    get_url.trim(),
+                                )
+                                .await
+                            };
+                            match upload_res {
                                 Ok(env) => {
                                     if let Ok(wire) = env.to_wire_text() {
                                         let mut guard = c_arc.lock().await;
@@ -633,10 +683,12 @@ impl MeduWireApp {
                                             };
                                             match res {
                                                 Ok(()) => {
-                                                    let _ = u_tx.send(UiEvent::MediaSaved(format!(
-                                                        "Encrypted & sent '{}'",
-                                                        env.filename
-                                                    )));
+                                                    let _ = u_tx.send(UiEvent::MediaSent {
+                                                        target,
+                                                        is_room,
+                                                        wire_text: wire,
+                                                        filename: env.filename,
+                                                    });
                                                 }
                                                 Err(e) => {
                                                     let _ = u_tx.send(UiEvent::Error(format!(
@@ -960,6 +1012,10 @@ impl MeduWireApp {
             file_path_input: String::new(),
             file_put_url_input: String::new(),
             file_get_url_input: String::new(),
+            media_gateway_input: meduwire_cli::DEFAULT_MEDIA_GATEWAY_URL.to_string(),
+            use_manual_r2_urls: false,
+            file_error: None,
+            settings_name_input: String::new(),
         }
     }
 
@@ -1038,9 +1094,45 @@ impl MeduWireApp {
                 UiEvent::AcceptUnknownLoaded(allow) => {
                     self.accept_unknown = allow;
                 }
+                UiEvent::DisplayNameLoaded(name) => {
+                    self.settings_name_input = name;
+                }
                 UiEvent::MediaSaved(msg) => {
                     self.status_banner = Some(msg);
                     self.show_file_modal = false;
+                }
+                UiEvent::MediaSent {
+                    target,
+                    is_room,
+                    wire_text,
+                    filename,
+                } => {
+                    self.status_banner = Some(format!("Encrypted & sent '{filename}'"));
+                    self.show_file_modal = false;
+                    let matches_active = if is_room {
+                        self.selected_room
+                            .and_then(|idx| self.rooms.get(idx))
+                            .map(|r| r.room_id == target)
+                            .unwrap_or(false)
+                    } else {
+                        self.selected_contact
+                            .and_then(|idx| self.contacts.get(idx))
+                            .map(|c| c.routing_id == target)
+                            .unwrap_or(false)
+                    };
+                    if matches_active {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        self.messages.push(MessageEntry {
+                            id: None,
+                            sender_name: "You".to_string(),
+                            text: wire_text,
+                            is_outbound: true,
+                            timestamp_unix: now,
+                        });
+                    }
                 }
                 UiEvent::BlockedContactsLoaded(list) => {
                     self.blocked_contacts = list;
@@ -1716,8 +1808,15 @@ impl MeduWireApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.compose_text)
                                 .hint_text("Message room (Sender Keys E2EE)...")
-                                .desired_width(ui.available_width() - 72.0),
+                                .desired_width((ui.available_width() - 108.0).max(100.0)),
                         );
+                        if ui
+                            .button("📎")
+                            .on_hover_text("Send Encrypted File (Cloudflare R2)")
+                            .clicked()
+                        {
+                            self.show_file_modal = true;
+                        }
                         let send_clicked = ui.button("Send").clicked();
                         let enter_pressed =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1990,6 +2089,19 @@ impl MeduWireApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_min_width(380.0);
+                    ui.label("Display Name (shown in Rooms & Embedded Channels):");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_name_input)
+                                .desired_width(290.0),
+                        );
+                        if ui.button("Save").clicked() {
+                            let _ = self.cmd_tx.send(BackendCmd::SetDisplayName(
+                                self.settings_name_input.clone(),
+                            ));
+                        }
+                    });
+                    ui.add_space(6.0);
                     ui.label("Relay URL:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings_relay_input)
@@ -2249,41 +2361,89 @@ impl MeduWireApp {
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(4.0);
-                    ui.label("R2 Presigned PUT URL:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.file_put_url_input)
-                            .hint_text("https://...r2.cloudflarestorage.com/...")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(4.0);
-                    ui.label("Public / Presigned GET URL:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.file_get_url_input)
-                            .hint_text("https://r2.meduwire.com/...")
-                            .desired_width(f32::INFINITY),
-                    );
+                    ui.checkbox(&mut self.use_manual_r2_urls, "Use manual presigned PUT/GET URLs");
+                    if self.use_manual_r2_urls {
+                        ui.add_space(4.0);
+                        ui.label("R2 Presigned PUT URL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.file_put_url_input)
+                                .hint_text("https://...r2.cloudflarestorage.com/...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label("Public / Presigned GET URL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.file_get_url_input)
+                                .hint_text("https://r2.meduwire.com/...")
+                                .desired_width(f32::INFINITY),
+                        );
+                    } else {
+                        ui.add_space(4.0);
+                        ui.label("R2 Media Gateway URL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.media_gateway_input)
+                                .hint_text("https://meduwire-media.meduwire.workers.dev")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    if let Some(err) = &self.file_error {
+                        ui.label(egui::RichText::new(err).small().color(egui::Color32::RED));
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Encrypt & Send").clicked() {
-                            if let Some(r_idx) = self.selected_room {
-                                if let Some(room) = self.rooms.get(r_idx) {
-                                    let _ = self.cmd_tx.send(BackendCmd::SendEncryptedFile {
-                                        target: room.room_id,
-                                        is_room: true,
-                                        file_path: self.file_path_input.clone(),
-                                        put_url: self.file_put_url_input.clone(),
-                                        get_url: self.file_get_url_input.clone(),
-                                    });
-                                }
-                            } else if let Some(c_idx) = self.selected_contact {
-                                if let Some(c) = self.contacts.get(c_idx) {
-                                    let _ = self.cmd_tx.send(BackendCmd::SendEncryptedFile {
-                                        target: c.routing_id,
-                                        is_room: false,
-                                        file_path: self.file_path_input.clone(),
-                                        put_url: self.file_put_url_input.clone(),
-                                        get_url: self.file_get_url_input.clone(),
-                                    });
+                            let fp = self
+                                .file_path_input
+                                .trim()
+                                .trim_matches(|c| c == '"' || c == '\'')
+                                .trim();
+                            let gw = self.media_gateway_input.trim();
+                            let put = self.file_put_url_input.trim();
+                            let get = self.file_get_url_input.trim();
+                            if fp.is_empty() {
+                                self.file_error = Some("Enter a local file path. (Paste regular links directly in the chat box.)".into());
+                            } else if !std::path::Path::new(fp).is_file() {
+                                self.file_error = Some("Local file not found. (To share a web link, paste it in the normal message box.)".into());
+                            } else if self.use_manual_r2_urls
+                                && (put.is_empty()
+                                    || get.is_empty()
+                                    || (!put.starts_with("http://") && !put.starts_with("https://")))
+                            {
+                                self.file_error = Some("Manual mode requires valid http(s):// PUT and GET URLs.".into());
+                            } else if !self.use_manual_r2_urls
+                                && (!gw.starts_with("http://") && !gw.starts_with("https://"))
+                            {
+                                self.file_error = Some("Gateway URL must start with http:// or https://".into());
+                            } else {
+                                self.file_error = None;
+                                self.status_banner = Some("Encrypting & uploading file...".into());
+                                let gw_opt = if self.use_manual_r2_urls {
+                                    None
+                                } else {
+                                    Some(gw.to_string())
+                                };
+                                if let Some(r_idx) = self.selected_room {
+                                    if let Some(room) = self.rooms.get(r_idx) {
+                                        let _ = self.cmd_tx.send(BackendCmd::SendEncryptedFile {
+                                            target: room.room_id,
+                                            is_room: true,
+                                            file_path: fp.to_string(),
+                                            gateway_url: gw_opt,
+                                            put_url: put.to_string(),
+                                            get_url: get.to_string(),
+                                        });
+                                    }
+                                } else if let Some(c_idx) = self.selected_contact {
+                                    if let Some(c) = self.contacts.get(c_idx) {
+                                        let _ = self.cmd_tx.send(BackendCmd::SendEncryptedFile {
+                                            target: c.routing_id,
+                                            is_room: false,
+                                            file_path: fp.to_string(),
+                                            gateway_url: gw_opt,
+                                            put_url: put.to_string(),
+                                            get_url: get.to_string(),
+                                        });
+                                    }
                                 }
                             }
                         }
