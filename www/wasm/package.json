@@ -1,0 +1,19 @@
+{
+  "name": "meduwire-wasm",
+  "type": "module",
+  "collaborators": [
+    "Pixelwalkers LLC <ops@meduwire.com>"
+  ],
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "files": [
+    "meduwire_wasm_bg.wasm",
+    "meduwire_wasm.js",
+    "meduwire_wasm.d.ts"
+  ],
+  "main": "meduwire_wasm.js",
+  "types": "meduwire_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
