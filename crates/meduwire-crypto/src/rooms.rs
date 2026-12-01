@@ -113,6 +113,53 @@ pub struct RoomDirectoryEntry {
     pub embed_origin: Option<String>,
 }
 
+/// Encrypted inner room message payload carrying sender alias and client source
+/// (`"desktop"`, `"cli"`, `"unity"`, or `"embed"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomChatPayload {
+    pub mw_room_v1: u8,
+    pub alias: String,
+    pub source: String,
+    pub text: String,
+}
+
+impl RoomChatPayload {
+    pub fn encode(alias: &str, source: &str, text: &str) -> String {
+        let p = Self {
+            mw_room_v1: 1,
+            alias: alias.trim().to_string(),
+            source: source.trim().to_string(),
+            text: text.to_string(),
+        };
+        serde_json::to_string(&p).unwrap_or_else(|_| text.to_string())
+    }
+
+    /// Returns `(alias, source, body_text)` if `raw` is a `RoomChatPayload`,
+    /// or `(None, None, raw)` for legacy plain-text room messages.
+    pub fn decode(raw: &str) -> (Option<String>, Option<String>, String) {
+        if let Ok(p) = serde_json::from_str::<Self>(raw) {
+            if p.mw_room_v1 == 1 {
+                let alias = if p.alias.is_empty() { None } else { Some(p.alias) };
+                let source = if p.source.is_empty() { None } else { Some(p.source) };
+                return (alias, source, p.text);
+            }
+        }
+        (None, None, raw.to_string())
+    }
+
+    /// Format a display label like `"[App] Terrence"` or `"[Web] Guest"`.
+    pub fn format_sender_label(alias: Option<&str>, source: Option<&str>, fallback: &str) -> String {
+        let name = alias.filter(|s| !s.is_empty()).unwrap_or(fallback);
+        match source {
+            Some("desktop") => format!("[App · Desktop] {name}"),
+            Some("cli") => format!("[App · CLI] {name}"),
+            Some("unity") => format!("[App · Unity] {name}"),
+            Some("embed") => format!("[Web] {name}"),
+            _ => name.to_string(),
+        }
+    }
+}
+
 /// Pairwise-encrypted distribution payload carrying a member's Sender Key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SenderKeyDistribution {

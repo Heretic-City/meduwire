@@ -37,8 +37,8 @@ pub use ratchet::ChainRatchet;
 pub use aead::{seal, open, build_aad, CryptoError};
 pub use session::SessionSetup;
 pub use rooms::{
-    derive_room_id, GateRule, RoomDirectoryEntry, RoomMetadata, RoomRole, RoomTier,
-    SenderKeyDistribution, SenderKeyState,
+    derive_room_id, GateRule, RoomChatPayload, RoomDirectoryEntry, RoomMetadata, RoomRole,
+    RoomTier, SenderKeyDistribution, SenderKeyState,
 };
 pub use media::{
     decrypt_media, encrypt_media, EncryptedMediaBlob, MediaEnvelope, MEDIA_ENVELOPE_PREFIX,

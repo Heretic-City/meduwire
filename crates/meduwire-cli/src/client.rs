@@ -9,8 +9,8 @@ use futures_util::{SinkExt, StreamExt};
 use meduwire_crypto::{
     build_aad, compute_snip12_message_hash, derive_local_address, derive_room_id, open, seal,
     sign_local_cert, ChainRatchet, DeviceCert, DeviceKeyPair, GateRule, LocalMockVerifier,
-    RoomDirectoryEntry, RoomMetadata, RoomRole, RoomTier, SenderKeyDistribution, SenderKeyState,
-    SessionSetup, AUTH_TYPE_LOCAL, AUTH_TYPE_STARKNET, SN_MAIN,
+    RoomChatPayload, RoomDirectoryEntry, RoomMetadata, RoomRole, RoomTier, SenderKeyDistribution,
+    SenderKeyState, SessionSetup, AUTH_TYPE_LOCAL, AUTH_TYPE_STARKNET, SN_MAIN,
 };
 use meduwire_protocol::{
     Frame, FRAME_VERSION, MSG_AUTH_CHALLENGE, MSG_BLOCKED_NOTICE, MSG_DELIVERY_ACK,
@@ -47,6 +47,8 @@ pub enum ClientEvent {
     RoomMessageReceived {
         room_id: [u8; 32],
         sender: [u8; 32],
+        sender_alias: Option<String>,
+        sender_source: Option<String>,
         plaintext: String,
         counter: u64,
         timestamp: u64,
@@ -623,7 +625,9 @@ impl MessengerClient {
                                             sk.chain_key(),
                                             sk.counter(),
                                         );
-                                        let plaintext = String::from_utf8_lossy(&pt).to_string();
+                                        let raw = String::from_utf8_lossy(&pt).to_string();
+                                        let (sender_alias, sender_source, plaintext) =
+                                            RoomChatPayload::decode(&raw);
                                         let now = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
                                             .unwrap()
@@ -632,13 +636,15 @@ impl MessengerClient {
                                             &room_id,
                                             &sender,
                                             "received",
-                                            &plaintext,
+                                            &raw,
                                             now,
                                             frame.counter,
                                         );
                                         let _ = event_tx.send(ClientEvent::RoomMessageReceived {
                                             room_id,
                                             sender,
+                                            sender_alias,
+                                            sender_source,
                                             plaintext,
                                             counter: frame.counter,
                                             timestamp: now,
@@ -918,6 +924,15 @@ impl MessengerClient {
         room_id: &[u8; 32],
         text: &str,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.send_room_msg_with_source(room_id, text, "cli").await
+    }
+
+    pub async fn send_room_msg_with_source(
+        &mut self,
+        room_id: &[u8; 32],
+        text: &str,
+        source: &str,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let my_rid = self.routing_id();
         let mut sk = match self.storage.load_sender_key(room_id, &my_rid)? {
             Some((key_id, ck, counter)) => {
@@ -925,15 +940,16 @@ impl MessengerClient {
             }
             None => SenderKeyState::generate(*room_id, my_rid, 1),
         };
+        let encoded = RoomChatPayload::encode(&self.name, source, text);
         let (counter, nonce, payload) = sk
-            .encrypt(text.as_bytes())
+            .encrypt(encoded.as_bytes())
             .map_err(|e| format!("room encrypt failed: {e}"))?;
         self.storage
             .save_sender_key(room_id, &my_rid, sk.key_id, sk.chain_key(), sk.counter())?;
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         self.storage
-            .save_room_message(room_id, &my_rid, "sent", text, now, counter)?;
+            .save_room_message(room_id, &my_rid, "sent", &encoded, now, counter)?;
 
         let frame = Frame::new_room_msg(my_rid, *room_id, counter, nonce, payload);
         if let Some(ws) = &self.ws_sender {

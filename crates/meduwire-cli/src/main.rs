@@ -230,8 +230,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         print!("> ");
                         let _ = io::stdout().flush();
                     }
-                    ClientEvent::RoomMessageReceived { room_id, sender, plaintext, counter, timestamp } => {
+                    ClientEvent::RoomMessageReceived { room_id, sender, sender_alias, sender_source, plaintext, counter, timestamp } => {
                         let sender_hex = hex::encode(sender);
+                        let who = meduwire_crypto::RoomChatPayload::format_sender_label(
+                            sender_alias.as_deref(),
+                            sender_source.as_deref(),
+                            &sender_hex[..12],
+                        );
                         let ts_tag = if show_utc {
                             format!(" [{}]", format_utc_timestamp(timestamp))
                         } else {
@@ -240,7 +245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         println!(
                             "\n[<-- ROOM {} | {} (ctr {}){}]: {}",
                             &hex::encode(room_id)[..8],
-                            &sender_hex[..12],
+                            who,
                             counter,
                             ts_tag,
                             plaintext

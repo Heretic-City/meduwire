@@ -15,6 +15,7 @@ export class WasmMeduWireClient {
     poll_event_json(): string;
     routing_id_hex(): string;
     send_room_text(room_id_hex: string, text: string): void;
+    send_room_text_with_meta(room_id_hex: string, alias: string, source: string, text: string): void;
 }
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -29,8 +30,9 @@ export interface InitOutput {
     readonly wasmmeduwireclient_poll_event_json: (a: number) => [number, number];
     readonly wasmmeduwireclient_routing_id_hex: (a: number) => [number, number];
     readonly wasmmeduwireclient_send_room_text: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly wasmmeduwireclient_send_room_text_with_meta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
     readonly wasm_bindgen_eb646f4ce057c4f9___convert__closures_____invoke___web_sys_449dd386707c5f62___features__gen_ErrorEvent__ErrorEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_eb646f4ce057c4f9___convert__closures_____invoke___web_sys_449dd386707c5f62___features__gen_ErrorEvent__ErrorEvent______true__8: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_eb646f4ce057c4f9___convert__closures_____invoke___web_sys_449dd386707c5f62___features__gen_ErrorEvent__ErrorEvent______true__9: (a: number, b: number, c: any) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

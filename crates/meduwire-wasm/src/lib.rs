@@ -9,7 +9,8 @@ use wasm_bindgen::prelude::*;
 
 use meduwire_crypto::{
     derive_local_address, derive_room_id, sign_local_cert, DeviceCert, DeviceKeyPair, GateRule,
-    RoomDirectoryEntry, RoomMetadata, RoomTier, SenderKeyDistribution, SenderKeyState, SN_MAIN,
+    RoomChatPayload, RoomDirectoryEntry, RoomMetadata, RoomTier, SenderKeyDistribution,
+    SenderKeyState, SN_MAIN,
 };
 use meduwire_protocol::{
     Frame, MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST,
@@ -25,6 +26,8 @@ pub enum WasmEvent {
     RoomMessage {
         room_id_hex: String,
         sender_hex: String,
+        sender_alias: Option<String>,
+        sender_source: Option<String>,
         plaintext: String,
         counter: u64,
     },
@@ -235,10 +238,14 @@ impl WasmClientCore {
                 let sender = frame.sender_routing_id;
                 if let Some(sk) = self.sender_keys.get_mut(&(room_id, sender)) {
                     if let Ok(pt) = sk.decrypt(frame.counter, &frame.nonce, &frame.ciphertext) {
+                        let raw = String::from_utf8_lossy(&pt).to_string();
+                        let (sender_alias, sender_source, plaintext) = RoomChatPayload::decode(&raw);
                         self.events.push_back(WasmEvent::RoomMessage {
                             room_id_hex: hex::encode(room_id),
                             sender_hex: hex::encode(sender),
-                            plaintext: String::from_utf8_lossy(&pt).to_string(),
+                            sender_alias,
+                            sender_source,
+                            plaintext,
                             counter: frame.counter,
                         });
                     }
@@ -333,15 +340,26 @@ impl WasmMeduWireClient {
     }
 
     pub fn send_room_text(&self, room_id_hex: &str, text: &str) -> Result<(), JsValue> {
+        self.send_room_text_with_meta(room_id_hex, "Guest", "embed", text)
+    }
+
+    pub fn send_room_text_with_meta(
+        &self,
+        room_id_hex: &str,
+        alias: &str,
+        source: &str,
+        text: &str,
+    ) -> Result<(), JsValue> {
         let bytes = hex::decode(room_id_hex.trim())
             .map_err(|e| JsValue::from_str(&format!("invalid room_id hex: {e}")))?;
         let room_id: [u8; 32] = bytes
             .try_into()
             .map_err(|_| JsValue::from_str("room_id must be 32 bytes"))?;
+        let encoded = RoomChatPayload::encode(alias, source, text);
         let frame = self
             .core
             .borrow_mut()
-            .build_room_msg_frame(room_id, text)
+            .build_room_msg_frame(room_id, &encoded)
             .map_err(|e| JsValue::from_str(&e))?;
         #[cfg(target_arch = "wasm32")]
         if let Some(ws) = &self.ws {

@@ -39,6 +39,13 @@
       this._pollTimer = null;
       this._lastSentAt = 0;
       this._sessionId = getOrCreateSessionId();
+      try {
+        this._alias =
+          sessionStorage.getItem("meduwire_embed_alias") ||
+          `Guest-${this._sessionId.slice(0, 4)}`;
+      } catch (_) {
+        this._alias = `Guest-${this._sessionId.slice(0, 4)}`;
+      }
     }
 
     connectedCallback() {
@@ -118,7 +125,31 @@
             border: 1px solid #21262d;
           }
           .msg.me { background: #1d3557; border-color: #2c4c7c; align-self: flex-end; }
-          .meta { font-size: 10px; color: #8b949e; margin-bottom: 2px; }
+          .meta { font-size: 10px; color: #8b949e; margin-bottom: 2px; display: flex; align-items: center; gap: 5px; }
+          .src-badge {
+            font-size: 9px;
+            font-weight: 700;
+            padding: 1px 5px;
+            border-radius: 4px;
+            text-transform: uppercase;
+          }
+          .src-app { background: #1b4332; color: #74c69d; border: 1px solid #2d6a4f; }
+          .src-web { background: #21262d; color: #8b949e; border: 1px solid #30363d; }
+          .alias-bar {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 14px;
+            background: #12171e;
+            border-bottom: 1px solid #21262d;
+            font-size: 11px;
+            color: #8b949e;
+          }
+          .alias-bar input {
+            padding: 3px 7px;
+            font-size: 11px;
+            max-width: 160px;
+          }
           .compose {
             display: flex;
             gap: 6px;
@@ -167,6 +198,10 @@
           </div>
           <span class="badge">${this.escape(modeBadge)}</span>
         </div>
+        <div class="alias-bar">
+          <span>Your name:</span>
+          <input id="alias-input" type="text" value="${this.escape(this._alias)}" maxlength="28" />
+        </div>
         <div class="log" id="log"></div>
         <div class="compose">
           <input id="input" type="text" placeholder="Message #${this.escape(this.roomName)} (PQ E2EE)..." />
@@ -180,6 +215,16 @@
         </div>
       `;
 
+      const aliasInput = this.shadowRoot.getElementById("alias-input");
+      if (aliasInput) {
+        aliasInput.addEventListener("input", () => {
+          const v = (aliasInput.value || "").trim();
+          this._alias = v || `Guest-${this._sessionId.slice(0, 4)}`;
+          try {
+            sessionStorage.setItem("meduwire_embed_alias", this._alias);
+          } catch (_) {}
+        });
+      }
       const input = this.shadowRoot.getElementById("input");
       const sendBtn = this.shadowRoot.getElementById("send");
       const submit = () => {
@@ -228,7 +273,8 @@
                 null
               );
             } else if (ev.type === "room_message") {
-              this.appendMessage(ev.sender_hex.slice(0, 10), ev.plaintext, false);
+              const label = ev.sender_alias || ev.sender_hex.slice(0, 10);
+              this.appendMessage(label, ev.plaintext, false, ev.sender_source);
             } else if (ev.type === "error") {
               this.appendSystem(ev.message);
             }
@@ -240,21 +286,31 @@
     }
 
     sendMessage(text) {
-      this.appendMessage("You", text, true);
+      this.appendMessage(this._alias, text, true, "embed");
       if (this._client && this._roomIdHex) {
         try {
-          this._client.send_room_text(this._roomIdHex, text);
+          if (this._client.send_room_text_with_meta) {
+            this._client.send_room_text_with_meta(this._roomIdHex, this._alias, "embed", text);
+          } else {
+            this._client.send_room_text(this._roomIdHex, text);
+          }
         } catch (err) {
           this.appendSystem(`Send failed: ${err}`);
         }
       }
     }
 
-    appendMessage(sender, text, isMe) {
+    appendMessage(sender, text, isMe, source) {
       const log = this.shadowRoot.getElementById("log");
       const div = document.createElement("div");
       div.className = isMe ? "msg me" : "msg";
-      div.innerHTML = `<div class="meta">${this.escape(sender)}</div><div>${this.escape(text)}</div>`;
+      let badgeHtml = "";
+      if (source === "desktop" || source === "cli" || source === "unity") {
+        badgeHtml = `<span class="src-badge src-app">App · ${this.escape(source)}</span>`;
+      } else if (source === "embed") {
+        badgeHtml = `<span class="src-badge src-web">Web</span>`;
+      }
+      div.innerHTML = `<div class="meta">${badgeHtml}<span>${this.escape(sender)}</span></div><div>${this.escape(text)}</div>`;
       log.appendChild(div);
       log.scrollTop = log.scrollHeight;
     }

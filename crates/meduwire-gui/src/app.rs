@@ -81,6 +81,8 @@ enum UiEvent {
     InboundRoomMessage {
         room_id: [u8; 32],
         sender: [u8; 32],
+        sender_alias: Option<String>,
+        sender_source: Option<String>,
         plaintext: String,
         timestamp: u64,
     },
@@ -622,7 +624,10 @@ impl MeduWireApp {
                                         let mut guard = c_arc.lock().await;
                                         if let Some(client) = guard.as_mut() {
                                             let res = if is_room {
-                                                client.send_room_msg(&target, &wire).await.map(|_| ())
+                                                client
+                                                    .send_room_msg_with_source(&target, &wire, "desktop")
+                                                    .await
+                                                    .map(|_| ())
                                             } else {
                                                 client.send_msg(&target, &wire).await.map(|_| ())
                                             };
@@ -810,16 +815,26 @@ impl MeduWireApp {
                                 if let Ok(rows) = client.storage.list_room_messages(&room_id, 100) {
                                     let entries = rows
                                         .into_iter()
-                                        .map(|r| MessageEntry {
-                                            id: Some(r.id),
-                                            sender_name: if r.direction == "sent" {
+                                        .map(|r| {
+                                            let (alias, source, body) =
+                                                meduwire_crypto::RoomChatPayload::decode(&r.plaintext);
+                                            let sender_name = if r.direction == "sent" {
                                                 "You".to_string()
                                             } else {
-                                                hex::encode(r.sender_routing_id)[..10].to_string()
-                                            },
-                                            text: r.plaintext,
-                                            is_outbound: r.direction == "sent",
-                                            timestamp_unix: r.timestamp,
+                                                let fb = hex::encode(r.sender_routing_id);
+                                                meduwire_crypto::RoomChatPayload::format_sender_label(
+                                                    alias.as_deref(),
+                                                    source.as_deref(),
+                                                    &fb[..10],
+                                                )
+                                            };
+                                            MessageEntry {
+                                                id: Some(r.id),
+                                                sender_name,
+                                                text: body,
+                                                is_outbound: r.direction == "sent",
+                                                timestamp_unix: r.timestamp,
+                                            }
                                         })
                                         .collect();
                                     let _ = u_tx.send(UiEvent::RoomMessagesLoaded(entries));
@@ -835,7 +850,9 @@ impl MeduWireApp {
                         bg_handle.spawn(async move {
                             let mut guard = c_arc.lock().await;
                             if let Some(client) = guard.as_mut() {
-                                if let Err(e) = client.send_room_msg(&room_id, &text).await {
+                                if let Err(e) =
+                                    client.send_room_msg_with_source(&room_id, &text, "desktop").await
+                                {
                                     let _ = u_tx.send(UiEvent::Error(format!("Room send failed: {e}")));
                                     e_ctx.request_repaint();
                                 }
@@ -1090,14 +1107,23 @@ impl MeduWireApp {
                 UiEvent::InboundRoomMessage {
                     room_id,
                     sender,
+                    sender_alias,
+                    sender_source,
                     plaintext,
                     timestamp,
                 } => {
                     if let Some(sel) = self.selected_room {
                         if self.rooms.get(sel).map(|r| r.room_id) == Some(room_id) {
+                            let fb = hex::encode(sender);
+                            let sender_name =
+                                meduwire_crypto::RoomChatPayload::format_sender_label(
+                                    sender_alias.as_deref(),
+                                    sender_source.as_deref(),
+                                    &fb[..10],
+                                );
                             self.messages.push(MessageEntry {
                                 id: None,
-                                sender_name: hex::encode(sender)[..10].to_string(),
+                                sender_name,
                                 text: plaintext,
                                 is_outbound: false,
                                 timestamp_unix: timestamp,
@@ -2421,6 +2447,8 @@ async fn forward_client_events(
             ClientEvent::RoomMessageReceived {
                 room_id,
                 sender,
+                sender_alias,
+                sender_source,
                 plaintext,
                 timestamp,
                 ..
@@ -2428,6 +2456,8 @@ async fn forward_client_events(
                 let _ = ui_tx.send(UiEvent::InboundRoomMessage {
                     room_id,
                     sender,
+                    sender_alias,
+                    sender_source,
                     plaintext,
                     timestamp,
                 });
