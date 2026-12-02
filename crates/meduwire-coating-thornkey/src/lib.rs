@@ -8,6 +8,72 @@ use serde_json::{json, Value};
 
 pub const THORNKEY_COATING_ID: &str = "meduwire-coating-thornkey";
 
+/// Spawns `@heretic-city/thornkey-loopback` in a dedicated terminal window with a fresh
+/// random bearer token and free `127.0.0.1` port, returning `(base_url, bearer_token)`.
+pub fn spawn_loopback_terminal(
+    runner_script: &std::path::Path,
+    thornkey_repo: &std::path::Path,
+) -> Result<(String, String), String> {
+    use rand::RngCore;
+    if !runner_script.is_file() {
+        return Err(format!(
+            "ThornKey runner script not found at {}",
+            runner_script.display()
+        ));
+    }
+    if !thornkey_repo.is_dir() {
+        return Err(format!(
+            "ThornKey repo directory not found at {}",
+            thornkey_repo.display()
+        ));
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read loopback port: {e}"))?
+        .port();
+    drop(listener);
+
+    let mut tok_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut tok_bytes);
+    let token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args([
+            "/C",
+            "start",
+            "ThornKey Wallet",
+            "bun",
+            "run",
+            &runner_script.to_string_lossy(),
+        ])
+        .env("THORNKEY_PORT", port.to_string())
+        .env("THORNKEY_TOKEN", &token)
+        .env("THORNKEY_REPO", thornkey_repo);
+        cmd.spawn()
+            .map_err(|e| format!("failed to launch ThornKey terminal (is bun installed?): {e}"))?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new("bun")
+            .arg("run")
+            .arg(runner_script)
+            .env("THORNKEY_PORT", port.to_string())
+            .env("THORNKEY_TOKEN", &token)
+            .env("THORNKEY_REPO", thornkey_repo)
+            .spawn()
+            .map_err(|e| format!("failed to launch ThornKey loopback (is bun installed?): {e}"))?;
+    }
+
+    Ok((base_url, token))
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TokenBalance {
     pub symbol: String,

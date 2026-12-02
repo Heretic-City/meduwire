@@ -8,6 +8,7 @@ description = "ThornKey capability coating for MeduWire (loopback Starknet signe
 
 [dependencies]
 meduwire-crypto = { path = "../meduwire-crypto" }
+rand = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

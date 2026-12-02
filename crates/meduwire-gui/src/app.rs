@@ -88,7 +88,10 @@ enum UiEvent {
     },
     HostedRoomsLoaded(Vec<meduwire_crypto::RoomDirectoryEntry>),
     DisplayNameLoaded(String),
-    MediaSaved(String),
+    MediaDecrypted {
+        sha256: String,
+        path: std::path::PathBuf,
+    },
     MediaSent {
         target: [u8; 32],
         is_room: bool,
@@ -102,6 +105,7 @@ enum UiEvent {
     ThornKeySignedIn {
         address: String,
     },
+    SettingsRestored(meduwire_storage::BackupUiSettings),
     LoggedOut,
 }
 
@@ -126,6 +130,7 @@ enum BackendCmd {
     },
     ExportBackup {
         passphrase: String,
+        ui_settings: meduwire_storage::BackupUiSettings,
     },
     Logout,
     AddContact {
@@ -252,6 +257,143 @@ pub struct MeduWireApp {
     thornkey_token_input: String,
     thornkey_address: Option<String>,
     thornkey_balances: Vec<(String, String)>,
+    downloaded_media: std::collections::HashMap<String, std::path::PathBuf>,
+    image_textures: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+}
+
+fn default_downloads_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    if let Some(h) = home {
+        let dir = std::path::PathBuf::from(h).join("Downloads").join("MeduWire");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let fallback = std::path::PathBuf::from("downloads");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn open_path_in_os(path: &std::path::Path, reveal_folder: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if reveal_folder {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &path.to_string_lossy()])
+                .spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if reveal_folder {
+            let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+        } else {
+            let _ = std::process::Command::new("open").arg(path).spawn();
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if reveal_folder {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_media_attachment(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    env: meduwire_crypto::MediaEnvelope,
+    text_color: egui::Color32,
+    downloaded_media: &std::collections::HashMap<String, std::path::PathBuf>,
+    image_textures: &mut std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    cmd_tx: &mpsc::Sender<BackendCmd>,
+    status_banner: &mut Option<String>,
+) {
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            let label_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("📎 {} ({} B)", env.filename, env.byte_len))
+                        .color(text_color)
+                        .underline(),
+                )
+                .sense(egui::Sense::click()),
+            );
+            if let Some(local_path) = downloaded_media.get(&env.sha256) {
+                if label_resp
+                    .on_hover_text(format!("Click to open {}", local_path.display()))
+                    .clicked()
+                {
+                    open_path_in_os(local_path, false);
+                }
+                if ui.small_button("Open File").clicked() {
+                    open_path_in_os(local_path, false);
+                }
+                if ui.small_button("Open Folder").clicked() {
+                    open_path_in_os(local_path, true);
+                }
+            } else {
+                if label_resp
+                    .on_hover_text("Click to download & decrypt")
+                    .clicked()
+                    || ui.small_button("Download & Decrypt").clicked()
+                {
+                    *status_banner = Some(format!("Downloading & decrypting '{}'...", env.filename));
+                    let _ = cmd_tx.send(BackendCmd::DownloadMedia(env.clone()));
+                }
+            }
+        });
+
+        if let Some(local_path) = downloaded_media.get(&env.sha256) {
+            if !image_textures.contains_key(&env.sha256) {
+                let ext = local_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+                let tex_opt = if is_img {
+                    std::fs::read(local_path)
+                        .ok()
+                        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                        .map(|img| {
+                            let rgba = img.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let color_img =
+                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            ctx.load_texture(
+                                format!("media-{}", env.sha256),
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        })
+                } else {
+                    None
+                };
+                image_textures.insert(env.sha256.clone(), tex_opt);
+            }
+            if let Some(Some(tex)) = image_textures.get(&env.sha256) {
+                ui.add_space(4.0);
+                let sz = tex.size_vec2();
+                let max_w = 240.0_f32;
+                let scale = if sz.x > max_w { max_w / sz.x } else { 1.0 };
+                let img_resp = ui.add(
+                    egui::Image::new((tex.id(), sz * scale)).sense(egui::Sense::click()),
+                );
+                if img_resp.on_hover_text("Click to open full image").clicked() {
+                    open_path_in_os(local_path, false);
+                }
+            }
+        }
+    });
 }
 
 /// Format a UNIX timestamp (seconds) strictly in UTC (`YYYY-MM-DD HH:MM:SS UTC`).
@@ -461,22 +603,46 @@ impl MeduWireApp {
                         relay_url,
                     } => {
                         bg_handle.spawn(async move {
+                            // Verify passphrase and decrypt in-memory first so a bad passphrase never wipes existing data.
+                            let probe = match Storage::open_in_memory() {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e.to_string()));
+                                    e_ctx.request_repaint();
+                                    return;
+                                }
+                            };
+                            if let Err(e) = probe.import_identity_backup_with_settings(&backup_blob, &passphrase) {
+                                let _ = u_tx.send(UiEvent::Error(format!("Restore failed: {e}")));
+                                e_ctx.request_repaint();
+                                return;
+                            }
+
                             match Storage::open(DEFAULT_DB_PATH) {
                                 Ok(storage) => {
                                     let _ = storage.reset_all();
-                                    if let Err(e) =
-                                        storage.import_identity_backup(&backup_blob, &passphrase)
+                                    let restored_ui = match storage
+                                        .import_identity_backup_with_settings(&backup_blob, &passphrase)
                                     {
-                                        let _ = u_tx.send(UiEvent::Error(format!(
-                                            "Restore failed: {e}"
-                                        )));
-                                        e_ctx.request_repaint();
-                                        return;
-                                    }
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            let _ = u_tx.send(UiEvent::Error(format!(
+                                                "Restore failed: {e}"
+                                            )));
+                                            e_ctx.request_repaint();
+                                            return;
+                                        }
+                                    };
+                                    let effective_relay = restored_ui
+                                        .relay_url
+                                        .clone()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(relay_url);
                                     let saved_name = storage
                                         .get_display_name()
                                         .unwrap_or_else(|| "Anon".to_string());
-                                    match MessengerClient::init_local(storage, &relay_url, &saved_name) {
+                                    let _ = u_tx.send(UiEvent::SettingsRestored(restored_ui));
+                                    match MessengerClient::init_local(storage, &effective_relay, &saved_name) {
                                         Ok(client) => {
                                             connect_and_pump(client, c_arc, u_tx, e_ctx.clone()).await;
                                         }
@@ -493,11 +659,14 @@ impl MeduWireApp {
                             }
                         });
                     }
-                    BackendCmd::ExportBackup { passphrase } => {
+                    BackendCmd::ExportBackup {
+                        passphrase,
+                        ui_settings,
+                    } => {
                         bg_handle.spawn(async move {
                             let guard = c_arc.lock().await;
                             if let Some(client) = guard.as_ref() {
-                                match client.storage.export_identity_backup(&passphrase) {
+                                match client.storage.export_full_backup(&passphrase, &ui_settings) {
                                     Ok(blob) => {
                                         let _ = u_tx.send(UiEvent::BackupExported(blob));
                                     }
@@ -729,17 +898,11 @@ impl MeduWireApp {
                     }
                     BackendCmd::DownloadMedia(env) => {
                         bg_handle.spawn(async move {
-                            match meduwire_cli::download_and_decrypt_media(
-                                &env,
-                                std::path::Path::new("downloads"),
-                            )
-                            .await
-                            {
+                            let sha = env.sha256.clone();
+                            let dir = default_downloads_dir();
+                            match meduwire_cli::download_and_decrypt_media(&env, &dir).await {
                                 Ok(path) => {
-                                    let _ = u_tx.send(UiEvent::MediaSaved(format!(
-                                        "Decrypted & saved to {}",
-                                        path.display()
-                                    )));
+                                    let _ = u_tx.send(UiEvent::MediaDecrypted { sha256: sha, path });
                                 }
                                 Err(e) => {
                                     let _ = u_tx.send(UiEvent::Error(e));
@@ -1136,6 +1299,8 @@ impl MeduWireApp {
             thornkey_token_input: std::env::var("THORNKEY_TOKEN").unwrap_or_default(),
             thornkey_address: None,
             thornkey_balances: Vec::new(),
+            downloaded_media: std::collections::HashMap::new(),
+            image_textures: std::collections::HashMap::new(),
         }
     }
 
@@ -1217,9 +1382,9 @@ impl MeduWireApp {
                 UiEvent::DisplayNameLoaded(name) => {
                     self.settings_name_input = name;
                 }
-                UiEvent::MediaSaved(msg) => {
-                    self.status_banner = Some(msg);
-                    self.show_file_modal = false;
+                UiEvent::MediaDecrypted { sha256, path } => {
+                    self.status_banner = Some(format!("Decrypted & saved to {}", path.display()));
+                    self.downloaded_media.insert(sha256, path);
                 }
                 UiEvent::MediaSent {
                     target,
@@ -1355,6 +1520,20 @@ impl MeduWireApp {
                     self.status_banner = Some(format!("Signed in via ThornKey (0x02): {address}"));
                     self.show_settings_modal = false;
                 }
+                UiEvent::SettingsRestored(s) => {
+                    if let Some(name) = s.display_name {
+                        self.settings_name_input = name;
+                    }
+                    if let Some(url) = s.relay_url {
+                        self.relay_url = url;
+                    }
+                    if let Some(allow) = s.accept_unknown {
+                        self.accept_unknown = allow;
+                    }
+                    if let Some(scale) = s.font_scale {
+                        self.font_scale = scale.clamp(0.8, 1.8);
+                    }
+                }
                 UiEvent::LoggedOut => {
                     self.onboarded = false;
                     self.selected_contact = None;
@@ -1367,6 +1546,12 @@ impl MeduWireApp {
                     self.routing_id_hex.clear();
                     self.show_settings_modal = false;
                     self.backup_exported_text = None;
+                    self.backup_pass_input.clear();
+                    self.restore_blob_input.clear();
+                    self.restore_pass_input.clear();
+                    self.thornkey_token_input.clear();
+                    self.file_path_input.clear();
+                    self.settings_name_input.clear();
                 }
             }
         }
@@ -1903,18 +2088,16 @@ impl MeduWireApp {
                                                     .color(egui::Color32::from_rgb(175, 200, 235)),
                                             );
                                             if let Some(env) = meduwire_crypto::MediaEnvelope::from_wire_text(&msg.text) {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "📎 {} ({} B)",
-                                                            env.filename, env.byte_len
-                                                        ))
-                                                        .color(egui::Color32::WHITE),
-                                                    );
-                                                    if ui.small_button("Download & Decrypt").clicked() {
-                                                        let _ = self.cmd_tx.send(BackendCmd::DownloadMedia(env));
-                                                    }
-                                                });
+                                                render_media_attachment(
+                                                    ui,
+                                                    ctx,
+                                                    env,
+                                                    egui::Color32::WHITE,
+                                                    &self.downloaded_media,
+                                                    &mut self.image_textures,
+                                                    &self.cmd_tx,
+                                                    &mut self.status_banner,
+                                                );
                                             } else {
                                                 ui.label(
                                                     egui::RichText::new(&msg.text)
@@ -2083,18 +2266,16 @@ impl MeduWireApp {
                                                     .color(text_color.linear_multiply(0.75)),
                                                 );
                         if let Some(env) = meduwire_crypto::MediaEnvelope::from_wire_text(&msg.text) {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "📎 {} ({} B)",
-                                        env.filename, env.byte_len
-                                    ))
-                                    .color(text_color),
-                                );
-                                if ui.small_button("Download & Decrypt").clicked() {
-                                    let _ = self.cmd_tx.send(BackendCmd::DownloadMedia(env));
-                                }
-                            });
+                            render_media_attachment(
+                                ui,
+                                ctx,
+                                env,
+                                text_color,
+                                &self.downloaded_media,
+                                &mut self.image_textures,
+                                &self.cmd_tx,
+                                &mut self.status_banner,
+                            );
                         } else {
                             ui.label(
                                 egui::RichText::new(&msg.text).color(text_color),
@@ -2346,6 +2527,16 @@ impl MeduWireApp {
                     if ui.button("Export Encrypted Backup").clicked() {
                         let _ = self.cmd_tx.send(BackendCmd::ExportBackup {
                             passphrase: self.backup_pass_input.clone(),
+                            ui_settings: meduwire_storage::BackupUiSettings {
+                                display_name: if self.settings_name_input.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(self.settings_name_input.trim().to_string())
+                                },
+                                relay_url: Some(self.relay_url.clone()),
+                                accept_unknown: Some(self.accept_unknown),
+                                font_scale: Some(self.font_scale),
+                            },
                         });
                     }
                     if let Some(blob) = &self.backup_exported_text {
@@ -2368,6 +2559,26 @@ impl MeduWireApp {
                             .desired_width(f32::INFINITY),
                     );
                     ui.horizontal(|ui| {
+                        if ui.button("Launch / Create ThornKey Wallet").clicked() {
+                            let repo = std::env::var("THORNKEY_REPO")
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|_| {
+                                    std::path::PathBuf::from(r"C:\Users\w11gpt\source\repos\Thornkey")
+                                });
+                            let runner = std::path::PathBuf::from("deploy/thornkey-loopback-runner.ts");
+                            match meduwire_coating_thornkey::spawn_loopback_terminal(&runner, &repo) {
+                                Ok((url, tok)) => {
+                                    self.thornkey_url_input = url;
+                                    self.thornkey_token_input = tok;
+                                    self.status_banner = Some(
+                                        "ThornKey wallet terminal opened — create/unlock your vault there, then click Fetch Balances or Sign In with ThornKey (0x02).".into(),
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_banner = Some(e);
+                                }
+                            }
+                        }
                         if ui.button("Fetch Balances").clicked() {
                             let _ = self.cmd_tx.send(BackendCmd::ThornKeyFetchBalances {
                                 url: self.thornkey_url_input.clone(),

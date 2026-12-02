@@ -58,7 +58,7 @@ pub struct MessageRow {
     pub counter: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ContactRow {
     pub starknet_address: String,
     pub routing_id: [u8; 32],
@@ -67,7 +67,7 @@ pub struct ContactRow {
     pub added_at: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RoomRow {
     pub room_id: [u8; 32],
     pub name: String,
@@ -75,6 +75,22 @@ pub struct RoomRow {
     pub gate_rule_json: String,
     pub my_role: String,
     pub joined_at: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct BackupUiSettings {
+    pub display_name: Option<String>,
+    pub relay_url: Option<String>,
+    pub accept_unknown: Option<bool>,
+    pub font_scale: Option<f32>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BackupPayloadV2 {
+    identity_bytes: Vec<u8>,
+    contacts: Vec<(ContactRow, Option<Vec<u8>>)>,
+    rooms: Vec<RoomRow>,
+    settings: BackupUiSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -1004,25 +1020,13 @@ impl Storage {
         Ok(())
     }
 
-    /// Export the local device keys + active certificate as a passphrase-encrypted
-    /// `meduwire-backup-v1:<base64>` string for safe account recovery.
-    pub fn export_identity_backup(&self, passphrase: &str) -> Result<String, StorageError> {
-        use base64::Engine;
-        use sha2::{Digest, Sha256};
-
-        if passphrase.is_empty() {
-            return Err(StorageError::KeyReconstruction("passphrase cannot be empty".into()));
-        }
-
+    fn pack_identity_bytes(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
         let (keys, sn_addr, chain_id) = self
             .load_device_keys()?
             .ok_or(StorageError::NotFound)?;
         let cert = self.load_local_cert()?.ok_or(StorageError::NotFound)?;
         let cert_bytes = cert.to_bytes();
 
-        // Pack plaintext payload:
-        // sign_sk (32) || kex_sk (32) || sn_addr (32) || chain_id (32)
-        // || pq_ek_len (4) || pq_ek || pq_dk_len (4) || pq_dk || cert_len (4) || cert_bytes
         let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(
             128 + 12 + keys.pq_ek.len() + keys.pq_dk.len() + cert_bytes.len(),
         ));
@@ -1036,77 +1040,10 @@ impl Storage {
         plain.extend_from_slice(&keys.pq_dk);
         plain.extend_from_slice(&(cert_bytes.len() as u32).to_be_bytes());
         plain.extend_from_slice(&cert_bytes);
-
-        let mut salt = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut salt);
-
-        let mut key_hash = Sha256::new();
-        key_hash.update(b"meduwire-backup-v1");
-        key_hash.update(&salt);
-        key_hash.update(passphrase.as_bytes());
-        let mut enc_key: [u8; 32] = key_hash.finalize().into();
-        // Stretch 10,000 rounds
-        for _ in 0..10_000 {
-            let mut h = Sha256::new();
-            h.update(&enc_key);
-            h.update(&salt);
-            enc_key = h.finalize().into();
-        }
-        let enc_key_z = zeroize::Zeroizing::new(enc_key);
-
-        let (ciphertext, nonce) = meduwire_crypto::seal(&enc_key_z, &plain, b"meduwire-backup-v1")
-            .map_err(|e| StorageError::KeyReconstruction(e.to_string()))?;
-
-        let mut blob = Vec::with_capacity(16 + 24 + ciphertext.len());
-        blob.extend_from_slice(&salt);
-        blob.extend_from_slice(&nonce);
-        blob.extend_from_slice(&ciphertext);
-
-        Ok(format!(
-            "meduwire-backup-v1:{}",
-            base64::engine::general_purpose::STANDARD.encode(blob)
-        ))
+        Ok(plain)
     }
 
-    /// Restore local device keys + active certificate from an encrypted `meduwire-backup-v1:...` string.
-    pub fn import_identity_backup(&self, backup_str: &str, passphrase: &str) -> Result<(), StorageError> {
-        use base64::Engine;
-        use sha2::{Digest, Sha256};
-
-        let b64 = backup_str
-            .trim()
-            .strip_prefix("meduwire-backup-v1:")
-            .ok_or_else(|| StorageError::KeyReconstruction("invalid backup prefix".into()))?;
-        let blob = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| StorageError::KeyReconstruction(e.to_string()))?;
-
-        if blob.len() < 16 + 24 + 16 {
-            return Err(StorageError::KeyReconstruction("backup blob too short".into()));
-        }
-
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&blob[..16]);
-        let mut nonce = [0u8; 24];
-        nonce.copy_from_slice(&blob[16..40]);
-        let ciphertext = &blob[40..];
-
-        let mut key_hash = Sha256::new();
-        key_hash.update(b"meduwire-backup-v1");
-        key_hash.update(&salt);
-        key_hash.update(passphrase.as_bytes());
-        let mut enc_key: [u8; 32] = key_hash.finalize().into();
-        for _ in 0..10_000 {
-            let mut h = Sha256::new();
-            h.update(&enc_key);
-            h.update(&salt);
-            enc_key = h.finalize().into();
-        }
-        let enc_key_z = zeroize::Zeroizing::new(enc_key);
-
-        let plain = meduwire_crypto::open(&enc_key_z, ciphertext, &nonce, b"meduwire-backup-v1")
-            .map_err(|_| StorageError::KeyReconstruction("wrong passphrase or corrupted backup".into()))?;
-
+    fn unpack_and_save_identity_bytes(&self, plain: &[u8]) -> Result<(), StorageError> {
         if plain.len() < 128 + 12 {
             return Err(StorageError::KeyReconstruction("decrypted backup truncated".into()));
         }
@@ -1139,9 +1076,9 @@ impl Storage {
             Ok(out)
         };
 
-        let pq_ek = read_vec(&plain, &mut pos)?;
-        let pq_dk = read_vec(&plain, &mut pos)?;
-        let cert_bytes = read_vec(&plain, &mut pos)?;
+        let pq_ek = read_vec(plain, &mut pos)?;
+        let pq_dk = read_vec(plain, &mut pos)?;
+        let cert_bytes = read_vec(plain, &mut pos)?;
 
         let mut keys = DeviceKeyPair::from_secret_bytes(sign_sk, kex_sk)
             .map_err(StorageError::KeyReconstruction)?;
@@ -1154,6 +1091,178 @@ impl Storage {
         self.save_device_keys(&keys, &sn_addr, &chain_id)?;
         self.save_local_cert(&cert)?;
         Ok(())
+    }
+
+    fn derive_backup_key(
+        domain: &[u8],
+        salt: &[u8; 16],
+        passphrase: &str,
+    ) -> zeroize::Zeroizing<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut key_hash = Sha256::new();
+        key_hash.update(domain);
+        key_hash.update(salt);
+        key_hash.update(passphrase.as_bytes());
+        let mut enc_key: [u8; 32] = key_hash.finalize().into();
+        for _ in 0..10_000 {
+            let mut h = Sha256::new();
+            h.update(&enc_key);
+            h.update(salt);
+            enc_key = h.finalize().into();
+        }
+        zeroize::Zeroizing::new(enc_key)
+    }
+
+    fn seal_backup_with_prefix(
+        prefix: &str,
+        aad: &[u8],
+        plain: &[u8],
+        passphrase: &str,
+    ) -> Result<String, StorageError> {
+        use base64::Engine;
+        if passphrase.is_empty() {
+            return Err(StorageError::KeyReconstruction("passphrase cannot be empty".into()));
+        }
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let enc_key_z = Self::derive_backup_key(aad, &salt, passphrase);
+        let (ciphertext, nonce) = meduwire_crypto::seal(&enc_key_z, plain, aad)
+            .map_err(|e| StorageError::KeyReconstruction(e.to_string()))?;
+        let mut blob = Vec::with_capacity(16 + 24 + ciphertext.len());
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        Ok(format!(
+            "{prefix}{}",
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        ))
+    }
+
+    fn open_backup_with_prefix(
+        prefix: &str,
+        aad: &[u8],
+        backup_str: &str,
+        passphrase: &str,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
+        use base64::Engine;
+        let b64 = backup_str
+            .trim()
+            .strip_prefix(prefix)
+            .ok_or_else(|| StorageError::KeyReconstruction("invalid backup prefix".into()))?;
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| StorageError::KeyReconstruction(e.to_string()))?;
+        if blob.len() < 16 + 24 + 16 {
+            return Err(StorageError::KeyReconstruction("backup blob too short".into()));
+        }
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&blob[..16]);
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&blob[16..40]);
+        let enc_key_z = Self::derive_backup_key(aad, &salt, passphrase);
+        let plain = meduwire_crypto::open(&enc_key_z, &blob[40..], &nonce, aad)
+            .map_err(|_| StorageError::KeyReconstruction("wrong passphrase or corrupted backup".into()))?;
+        Ok(zeroize::Zeroizing::new(plain))
+    }
+
+    /// Export the local device keys + active certificate as a passphrase-encrypted
+    /// `meduwire-backup-v1:<base64>` string for safe account recovery.
+    pub fn export_identity_backup(&self, passphrase: &str) -> Result<String, StorageError> {
+        let plain = self.pack_identity_bytes()?;
+        Self::seal_backup_with_prefix("meduwire-backup-v1:", b"meduwire-backup-v1", &plain, passphrase)
+    }
+
+    /// Export full account state (keys, cert, contacts, blocked contacts, rooms, and settings)
+    /// as a passphrase-encrypted `meduwire-backup-v2:<base64>` string.
+    pub fn export_full_backup(
+        &self,
+        passphrase: &str,
+        ui_settings: &BackupUiSettings,
+    ) -> Result<String, StorageError> {
+        let identity_bytes = self.pack_identity_bytes()?.to_vec();
+        let mut all_contacts = self.list_contacts()?;
+        all_contacts.extend(self.list_blocked_contacts()?);
+        let mut contacts = Vec::with_capacity(all_contacts.len());
+        for c in all_contacts {
+            let cert_bytes = self.load_peer_cert(&c.routing_id)?.map(|cert| cert.to_bytes());
+            contacts.push((c, cert_bytes));
+        }
+        let rooms = self.list_rooms()?;
+        let mut settings = ui_settings.clone();
+        if settings.display_name.is_none() {
+            settings.display_name = self.get_display_name();
+        }
+        if settings.accept_unknown.is_none() {
+            settings.accept_unknown = Some(self.get_accept_unknown());
+        }
+        let payload = BackupPayloadV2 {
+            identity_bytes,
+            contacts,
+            rooms,
+            settings,
+        };
+        let plain = serde_json::to_vec(&payload)
+            .map_err(|e| StorageError::KeyReconstruction(e.to_string()))?;
+        Self::seal_backup_with_prefix("meduwire-backup-v2:", b"meduwire-backup-v2", &plain, passphrase)
+    }
+
+    /// Restore local device keys + active certificate (plus contacts, rooms, and settings for v2)
+    /// from an encrypted `meduwire-backup-v1:...` or `meduwire-backup-v2:...` string.
+    pub fn import_identity_backup_with_settings(
+        &self,
+        backup_str: &str,
+        passphrase: &str,
+    ) -> Result<BackupUiSettings, StorageError> {
+        let trimmed = backup_str.trim();
+        if trimmed.starts_with("meduwire-backup-v2:") {
+            let plain = Self::open_backup_with_prefix(
+                "meduwire-backup-v2:",
+                b"meduwire-backup-v2",
+                trimmed,
+                passphrase,
+            )?;
+            let payload: BackupPayloadV2 = serde_json::from_slice(&plain)
+                .map_err(|e| StorageError::KeyReconstruction(format!("invalid v2 payload: {e}")))?;
+            self.unpack_and_save_identity_bytes(&payload.identity_bytes)?;
+            for (c, cert_bytes) in &payload.contacts {
+                self.save_contact(&c.starknet_address, &c.routing_id, &c.display_name)?;
+                if c.blocked {
+                    let _ = self.block_contact(&c.routing_id);
+                }
+                if let Some(cb) = cert_bytes {
+                    if let Ok(cert) = DeviceCert::from_bytes(cb) {
+                        let _ = self.save_peer_cert(&cert);
+                    }
+                }
+            }
+            for r in &payload.rooms {
+                self.save_room(r)?;
+            }
+            if let Some(ref name) = payload.settings.display_name {
+                if !name.trim().is_empty() {
+                    let _ = self.set_display_name(name);
+                }
+            }
+            if let Some(allow) = payload.settings.accept_unknown {
+                let _ = self.set_accept_unknown(allow);
+            }
+            Ok(payload.settings)
+        } else {
+            let plain = Self::open_backup_with_prefix(
+                "meduwire-backup-v1:",
+                b"meduwire-backup-v1",
+                trimmed,
+                passphrase,
+            )?;
+            self.unpack_and_save_identity_bytes(&plain)?;
+            Ok(BackupUiSettings::default())
+        }
+    }
+
+    /// Restore local device keys + active certificate from an encrypted backup string.
+    pub fn import_identity_backup(&self, backup_str: &str, passphrase: &str) -> Result<(), StorageError> {
+        self.import_identity_backup_with_settings(backup_str, passphrase)
+            .map(|_| ())
     }
 }
 
@@ -1409,5 +1518,36 @@ mod tests {
         assert_eq!(restored_keys.pq_ek, keys.pq_ek);
         assert_eq!(restored_sn, sn);
         assert_eq!(s2.load_local_cert().unwrap().unwrap().nonce, 3);
+
+        // Full v2 backup roundtrip (contacts, rooms, settings)
+        s1.save_contact("0x01", &[0x22; 32], "Alice")
+        .unwrap();
+        s1.save_room(&RoomRow {
+            room_id: [0x33; 32],
+            name: "heretic".into(),
+            tier: "free".into(),
+            gate_rule_json: "{}".into(),
+            my_role: "member".into(),
+            joined_at: 100,
+        })
+        .unwrap();
+        let v2 = s1
+            .export_full_backup(
+                "pass-v2",
+                &BackupUiSettings {
+                    display_name: Some("Heretic".into()),
+                    relay_url: Some("wss://relay.meduwire.com".into()),
+                    accept_unknown: Some(false),
+                    font_scale: Some(1.2),
+                },
+            )
+            .unwrap();
+        assert!(v2.starts_with("meduwire-backup-v2:"));
+        let s3 = Storage::open_in_memory().unwrap();
+        let restored_ui = s3.import_identity_backup_with_settings(&v2, "pass-v2").unwrap();
+        assert_eq!(restored_ui.display_name.as_deref(), Some("Heretic"));
+        assert_eq!(restored_ui.font_scale, Some(1.2));
+        assert_eq!(s3.list_contacts().unwrap().len(), 1);
+        assert_eq!(s3.list_rooms().unwrap().len(), 1);
     }
 }
