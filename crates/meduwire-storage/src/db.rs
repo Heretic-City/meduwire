@@ -763,6 +763,28 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_remember_me(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'remember_me'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        val.map(|v| v == "1" || v == "true").unwrap_or(false)
+    }
+
+    pub fn set_remember_me(&self, remember: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('remember_me', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if remember { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
     pub fn get_display_name(&self) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(

@@ -8,6 +8,46 @@ use serde_json::{json, Value};
 
 pub const THORNKEY_COATING_ID: &str = "meduwire-coating-thornkey";
 
+const EMBEDDED_RUNNER_TS: &str = include_str!("../../../deploy/thornkey-loopback-runner.ts");
+
+/// Locates `deploy/thornkey-loopback-runner.ts` (via `THORNKEY_RUNNER_SCRIPT`, CWD, or walking up
+/// from the executable), or materializes the embedded copy into `~/.meduwire/thornkey-loopback-runner.ts`.
+pub fn resolve_or_write_runner_script() -> Result<std::path::PathBuf, String> {
+    if let Ok(p) = std::env::var("THORNKEY_RUNNER_SCRIPT") {
+        let pb = std::path::PathBuf::from(p.trim());
+        if pb.is_file() {
+            return Ok(pb);
+        }
+    }
+    let rel = std::path::Path::new("deploy").join("thornkey-loopback-runner.ts");
+    if rel.is_file() {
+        return Ok(rel);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        while let Some(d) = dir {
+            let candidate = d.join(&rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            dir = d.parent();
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .ok_or_else(|| "cannot locate home directory for ThornKey runner script".to_string())?;
+    let out = std::path::PathBuf::from(home)
+        .join(".meduwire")
+        .join("thornkey-loopback-runner.ts");
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&out, EMBEDDED_RUNNER_TS)
+        .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+    Ok(out)
+}
+
 /// Spawns `@heretic-city/thornkey-loopback` in a dedicated terminal window with a fresh
 /// random bearer token and free `127.0.0.1` port, returning `(base_url, bearer_token)`.
 pub fn spawn_loopback_terminal(
@@ -72,6 +112,89 @@ pub fn spawn_loopback_terminal(
     }
 
     Ok((base_url, token))
+}
+
+/// Spawns ThornKey loopback silently in the background (`THORNKEY_GUI_MANAGED=1`, no console window)
+/// for `meduwire-gui`, returning `(base_url, bearer_token, child_process)`.
+pub fn spawn_silent_loopback_daemon(
+    runner_script: &std::path::Path,
+    thornkey_repo: &std::path::Path,
+) -> Result<(String, String, std::process::Child), String> {
+    use rand::RngCore;
+    use std::process::Stdio;
+
+    if !runner_script.is_file() {
+        return Err(format!(
+            "ThornKey runner script not found at {}",
+            runner_script.display()
+        ));
+    }
+    if !thornkey_repo.is_dir() {
+        return Err(format!(
+            "ThornKey repo directory not found at {}",
+            thornkey_repo.display()
+        ));
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read loopback port: {e}"))?
+        .port();
+    drop(listener);
+
+    let mut tok_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut tok_bytes);
+    let token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    #[cfg(target_os = "windows")]
+    let child = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "bun", "run", &runner_script.to_string_lossy()])
+            .env("THORNKEY_PORT", port.to_string())
+            .env("THORNKEY_TOKEN", &token)
+            .env("THORNKEY_REPO", thornkey_repo)
+            .env("THORNKEY_GUI_MANAGED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("failed to start silent ThornKey daemon (is bun installed?): {e}"))?
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let child = {
+        std::process::Command::new("bun")
+            .arg("run")
+            .arg(runner_script)
+            .env("THORNKEY_PORT", port.to_string())
+            .env("THORNKEY_TOKEN", &token)
+            .env("THORNKEY_REPO", thornkey_repo)
+            .env("THORNKEY_GUI_MANAGED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to start silent ThornKey daemon (is bun installed?): {e}"))?
+    };
+
+    Ok((base_url, token, child))
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThornKeyStatus {
+    pub has_vault: bool,
+    pub unlocked: bool,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub vault_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -213,6 +336,68 @@ impl ThornKeyLoopbackClient {
             .ok_or_else(|| format!("ThornKey RPC '{method}' returned empty result"))
     }
 
+    pub async fn status(&self) -> Result<ThornKeyStatus, String> {
+        let val = self.rpc_call("thornkey_status", json!({})).await?;
+        serde_json::from_value(val).map_err(|e| format!("invalid status payload: {e}"))
+    }
+
+    pub async fn create_vault(&self, passphrase: &str) -> Result<String, String> {
+        let val = self
+            .rpc_call(
+                "thornkey_createVault",
+                json!({ "passphrase": passphrase, "label": "MeduWire" }),
+            )
+            .await?;
+        val.get("address")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "thornkey_createVault did not return address".to_string())
+    }
+
+    pub async fn import_private_key(
+        &self,
+        private_key: &str,
+        passphrase: &str,
+    ) -> Result<String, String> {
+        let val = self
+            .rpc_call(
+                "thornkey_importPrivateKey",
+                json!({ "privateKey": private_key, "passphrase": passphrase, "label": "MeduWire" }),
+            )
+            .await?;
+        val.get("address")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "thornkey_importPrivateKey did not return address".to_string())
+    }
+
+    pub async fn unlock(&self, passphrase: &str) -> Result<String, String> {
+        let val = self
+            .rpc_call("thornkey_unlock", json!({ "passphrase": passphrase }))
+            .await?;
+        val.get("address")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "thornkey_unlock did not return address".to_string())
+    }
+
+    pub async fn lock(&self) -> Result<(), String> {
+        let _ = self.rpc_call("thornkey_lock", json!({})).await?;
+        Ok(())
+    }
+
+    pub async fn export_backup(&self, backup_passphrase: &str) -> Result<String, String> {
+        let val = self
+            .rpc_call(
+                "thornkey_exportBackup",
+                json!({ "backupPassphrase": backup_passphrase }),
+            )
+            .await?;
+        val.as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| "thornkey_exportBackup did not return string".to_string())
+    }
+
     pub async fn get_address(&self) -> Result<String, String> {
         let val = self.rpc_call("thornkey_getAddress", json!({})).await?;
         val.as_str()
@@ -251,11 +436,11 @@ impl ThornKeyLoopbackClient {
         serde_json::from_value(val).map_err(|e| format!("invalid executeCalls result: {e}"))
     }
 
-    /// Sign a MeduWire `0x02` `DeviceCert` via `thornkey_signSnip12` (triggers explicit user approval).
+    /// Sign a MeduWire `0x02` `DeviceCert` via `thornkey_signSnip12`.
     pub async fn sign_device_cert(&self, cert: &mut DeviceCert) -> Result<(), String> {
         cert.auth_type = AUTH_TYPE_STARKNET;
         let typed_data = build_snip12_typed_data_json(cert);
-        let sig_strs = self.sign_snip12(&typed_data, Some("SN_MAIN")).await?;
+        let sig_strs = self.sign_snip12(&typed_data, None).await?;
         let mut felts = Vec::with_capacity(sig_strs.len());
         for s in &sig_strs {
             felts.push(parse_starknet_felt_be(s)?);
