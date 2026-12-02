@@ -9,6 +9,7 @@ license.workspace = true
 meduwire-crypto = { path = "../meduwire-crypto" }
 meduwire-protocol = { path = "../meduwire-protocol" }
 meduwire-storage = { path = "../meduwire-storage" }
+meduwire-coating-thornkey = { path = "../meduwire-coating-thornkey" }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }

@@ -333,6 +333,11 @@ impl MessengerClient {
         format!("{:#x}", hash)
     }
 
+    pub fn save_local_cert(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.storage.save_local_cert(&self.cert)?;
+        Ok(())
+    }
+
     pub fn routing_id(&self) -> [u8; 32] {
         self.cert.routing_id()
     }

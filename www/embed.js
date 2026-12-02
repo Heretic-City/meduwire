@@ -28,7 +28,7 @@
 
   class MeduWireChannel extends HTMLElement {
     static get observedAttributes() {
-      return ["room", "mode", "tier", "relay", "wasm-url"];
+      return ["room", "mode", "tier", "relay", "wasm-url", "coating", "thornkey-url"];
     }
 
     constructor() {
@@ -38,6 +38,8 @@
       this._roomIdHex = null;
       this._pollTimer = null;
       this._lastSentAt = 0;
+      this._thornkey = null;
+      this._thornkeyOpen = false;
       this._sessionId = getOrCreateSessionId();
       try {
         this._alias =
@@ -71,6 +73,15 @@
     }
     get wasmUrl() {
       return this.getAttribute("wasm-url") || "";
+    }
+    get coating() {
+      return (this.getAttribute("coating") || "").toLowerCase();
+    }
+    get thornkeyUrl() {
+      return this.getAttribute("thornkey-url") || "./coatings/thornkey.js";
+    }
+    get thornkeyProvider() {
+      return this._thornkey ? this._thornkey.provider : null;
     }
 
     render() {
@@ -190,6 +201,35 @@
             text-decoration: none;
             font-weight: 600;
           }
+          .tk-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 6px 14px;
+            background: #10151c;
+            border-bottom: 1px solid #21262d;
+            font-size: 11px;
+          }
+          .tk-btn-sm {
+            background: #21262d;
+            color: #e6edf3;
+            border: 1px solid #30363d;
+            padding: 4px 8px;
+            font-size: 11px;
+            border-radius: 6px;
+            cursor: pointer;
+          }
+          .tk-btn-accent {
+            background: #6e40c9;
+            border-color: #8957e5;
+          }
+          .tk-slot {
+            padding: 10px 14px;
+            background: #0b0f14;
+            border-bottom: 1px solid #30363d;
+          }
+          .hidden { display: none; }
         </style>
         <div class="hdr">
           <div>
@@ -202,6 +242,14 @@
           <span>Your name:</span>
           <input id="alias-input" type="text" value="${this.escape(this._alias)}" maxlength="28" />
         </div>
+        <div class="tk-bar">
+          <span id="tk-status">Coating: Guest (0x01)</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="tk-btn-sm" id="tk-toggle">ThornKey Wallet</button>
+            <button type="button" class="tk-btn-sm tk-btn-accent hidden" id="tk-auth">Sign In (0x02)</button>
+          </div>
+        </div>
+        <div class="tk-slot hidden" id="tk-slot"></div>
         <div class="log" id="log"></div>
         <div class="compose">
           <input id="input" type="text" placeholder="Message #${this.escape(this.roomName)} (PQ E2EE)..." />
@@ -243,6 +291,84 @@
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") submit();
       });
+
+      const tkToggle = this.shadowRoot.getElementById("tk-toggle");
+      const tkAuth = this.shadowRoot.getElementById("tk-auth");
+      if (tkToggle) {
+        tkToggle.addEventListener("click", () => this.toggleThornKey());
+      }
+      if (tkAuth) {
+        tkAuth.addEventListener("click", () => this.authenticateWithThornKey());
+      }
+      if (this.coating === "thornkey") {
+        this.ensureThornKeyMounted();
+      }
+    }
+
+    async ensureThornKeyMounted() {
+      if (this._thornkey) return this._thornkey;
+      const tkStatus = this.shadowRoot.getElementById("tk-status");
+      const tkSlot = this.shadowRoot.getElementById("tk-slot");
+      const tkAuth = this.shadowRoot.getElementById("tk-auth");
+      try {
+        const tk = await import(this.thornkeyUrl);
+        const storage = tk.createBrowserStorage();
+        const backend = tk.createPureTsBackend();
+        const vault = new tk.ThornKeyVault({ storage, backend });
+        const signer = new tk.ThornKeySigner(vault);
+        const widget = tk.mountThornKeyWidget(tkSlot, {
+          vault,
+          signer,
+          networkLabel: "Starknet Mainnet",
+        });
+        const provider = tk.createMeduWireProvider(signer, {
+          origin: window.location.origin,
+          onApproval: widget.controller.onApproval,
+        });
+        this._thornkey = { tk, vault, signer, widget, provider };
+        if (tkStatus) tkStatus.textContent = "Coating: meduwire-coating-thornkey";
+        if (tkAuth) tkAuth.classList.remove("hidden");
+        return this._thornkey;
+      } catch (err) {
+        if (tkStatus) tkStatus.textContent = `ThornKey load error: ${err}`;
+        return null;
+      }
+    }
+
+    async toggleThornKey() {
+      const tkSlot = this.shadowRoot.getElementById("tk-slot");
+      if (!tkSlot) return;
+      this._thornkeyOpen = !this._thornkeyOpen;
+      tkSlot.classList.toggle("hidden", !this._thornkeyOpen);
+      if (this._thornkeyOpen) {
+        await this.ensureThornKeyMounted();
+      }
+    }
+
+    async authenticateWithThornKey() {
+      const tkStatus = this.shadowRoot.getElementById("tk-status");
+      const statusEl = this.shadowRoot.getElementById("status");
+      const bundle = await this.ensureThornKeyMounted();
+      if (!bundle || !this._client) {
+        this.appendSystem("Connect WASM relay & unlock ThornKey first.");
+        return;
+      }
+      try {
+        const address = await bundle.provider.getAddress();
+        const nowSecs = Math.floor(Date.now() / 1000);
+        const typedDataJson = this._client.prepare_starknet_auth_json(address, nowSecs);
+        const typedData = JSON.parse(typedDataJson);
+        const sig = await bundle.provider.signSnip12(typedData);
+        this._client.complete_starknet_auth(JSON.stringify(sig));
+        this._roomIdHex = null;
+        this._client.connect(this.relayUrl);
+        const short = `${address.slice(0, 8)}...${address.slice(-6)}`;
+        if (tkStatus) tkStatus.textContent = `ThornKey 0x02: ${short}`;
+        if (statusEl) statusEl.textContent = `Starknet ${short} · Connected (${this.relayUrl})`;
+        this.appendSystem(`Authenticated 0x02 Starknet identity (${short}) via ThornKey.`);
+      } catch (err) {
+        this.appendSystem(`ThornKey auth failed: ${err}`);
+      }
     }
 
     async bootWasmClient() {
@@ -342,6 +468,8 @@
       if (scriptEl.dataset.tier) el.setAttribute("tier", scriptEl.dataset.tier);
       if (scriptEl.dataset.relay) el.setAttribute("relay", scriptEl.dataset.relay);
       if (scriptEl.dataset.wasmUrl) el.setAttribute("wasm-url", scriptEl.dataset.wasmUrl);
+      if (scriptEl.dataset.coating) el.setAttribute("coating", scriptEl.dataset.coating);
+      if (scriptEl.dataset.thornkeyUrl) el.setAttribute("thornkey-url", scriptEl.dataset.thornkeyUrl);
       scriptEl.parentNode.insertBefore(el, scriptEl.nextSibling);
     };
     if (document.readyState === "loading") {

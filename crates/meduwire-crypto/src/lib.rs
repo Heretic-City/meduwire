@@ -30,8 +30,8 @@ pub use cert::{DeviceCert, AuthError, AUTH_TYPE_LOCAL, AUTH_TYPE_STARKNET};
 #[cfg(not(target_arch = "wasm32"))]
 pub use verifier::StarknetRpcVerifier;
 pub use verifier::{
-    IdentityVerifier, LocalMockVerifier, LocalRootVerifier,
-    CompositeVerifier, compute_snip12_message_hash, sign_local_cert,
+    build_snip12_typed_data_json, compute_snip12_message_hash, parse_starknet_felt_be,
+    sign_local_cert, CompositeVerifier, IdentityVerifier, LocalMockVerifier, LocalRootVerifier,
 };
 pub use ratchet::ChainRatchet;
 pub use aead::{seal, open, build_aad, CryptoError};

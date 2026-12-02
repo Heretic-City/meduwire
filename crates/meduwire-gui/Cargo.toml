@@ -13,6 +13,7 @@ path = "src/main.rs"
 meduwire-crypto = { path = "../meduwire-crypto" }
 meduwire-storage = { path = "../meduwire-storage" }
 meduwire-cli = { path = "../meduwire-cli" }
+meduwire-coating-thornkey = { path = "../meduwire-coating-thornkey" }
 eframe = { workspace = true }
 egui = { workspace = true }
 tokio = { workspace = true }

@@ -159,6 +159,68 @@ fn split_u256_be(bytes: &[u8; 32]) -> (u128, u128) {
     (low, high)
 }
 
+/// Build the SNIP-12 Rev 1 `TypedData` JSON matching [`compute_snip12_message_hash`]
+/// so Starknet wallets (such as ThornKey) can sign a `DeviceCert` (`0x02`).
+pub fn build_snip12_typed_data_json(cert: &DeviceCert) -> serde_json::Value {
+    let account = format!("{:#x}", Felt::from_bytes_be(&cert.starknet_address));
+    let (sign_low, sign_high) = split_u256_be(&cert.device_sign_pk);
+    let (kex_low, kex_high) = split_u256_be(&cert.device_kex_pk);
+    let chain_id = if cert.chain_id == crate::SN_MAIN {
+        serde_json::Value::String("SN_MAIN".to_string())
+    } else {
+        serde_json::Value::String(format!("{:#x}", Felt::from_bytes_be(&cert.chain_id)))
+    };
+
+    serde_json::json!({
+        "types": {
+            "StarknetDomain": [
+                { "name": "name", "type": "shortstring" },
+                { "name": "version", "type": "shortstring" },
+                { "name": "chainId", "type": "shortstring" },
+                { "name": "revision", "type": "shortstring" }
+            ],
+            "DeviceCert": [
+                { "name": "account", "type": "ContractAddress" },
+                { "name": "sign_pk_low", "type": "u128" },
+                { "name": "sign_pk_high", "type": "u128" },
+                { "name": "kex_pk_low", "type": "u128" },
+                { "name": "kex_pk_high", "type": "u128" },
+                { "name": "nonce", "type": "u128" },
+                { "name": "issued_at", "type": "timestamp" },
+                { "name": "expires_at", "type": "timestamp" }
+            ]
+        },
+        "primaryType": "DeviceCert",
+        "domain": {
+            "name": "MeduWire",
+            "version": "1",
+            "chainId": chain_id,
+            "revision": "1"
+        },
+        "message": {
+            "account": account,
+            "sign_pk_low": sign_low.to_string(),
+            "sign_pk_high": sign_high.to_string(),
+            "kex_pk_low": kex_low.to_string(),
+            "kex_pk_high": kex_high.to_string(),
+            "nonce": cert.nonce.to_string(),
+            "issued_at": cert.issued_at.to_string(),
+            "expires_at": cert.expires_at.to_string()
+        }
+    })
+}
+
+/// Parse a hex or decimal Starknet felt string into a 32-byte big-endian word.
+pub fn parse_starknet_felt_be(s: &str) -> Result<[u8; 32], String> {
+    let trimmed = s.trim();
+    let felt = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        Felt::from_hex(trimmed).map_err(|e| format!("invalid felt hex '{trimmed}': {e}"))?
+    } else {
+        Felt::from_dec_str(trimmed).map_err(|e| format!("invalid felt dec '{trimmed}': {e}"))?
+    };
+    Ok(felt.to_bytes_be())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct StarknetRpcVerifier {
     rpc_url: String,
@@ -636,6 +698,12 @@ mod tests {
         let hash2 = compute_snip12_message_hash(&cert);
         assert_eq!(hash1, hash2);
         assert_ne!(hash1, Felt::ZERO);
+
+        let td = build_snip12_typed_data_json(&cert);
+        assert_eq!(td["primaryType"], "DeviceCert");
+        assert_eq!(td["domain"]["name"], "MeduWire");
+        assert_eq!(td["domain"]["revision"], "1");
+        assert_eq!(td["message"]["nonce"], cert.nonce.to_string());
     }
 
     #[tokio::test]

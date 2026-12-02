@@ -1,0 +1,17 @@
+[package]
+name = "meduwire-coating-thornkey"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "ThornKey capability coating for MeduWire (loopback Starknet signer bridge client)"
+
+[dependencies]
+meduwire-crypto = { path = "../meduwire-crypto" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }

@@ -95,6 +95,13 @@ enum UiEvent {
         wire_text: String,
         filename: String,
     },
+    ThornKeyBalancesLoaded {
+        address: String,
+        balances: Vec<(String, String)>,
+    },
+    ThornKeySignedIn {
+        address: String,
+    },
     LoggedOut,
 }
 
@@ -165,6 +172,16 @@ enum BackendCmd {
     LeaveRoom([u8; 32]),
     CheckUpdates,
     Reconnect(String),
+    ThornKeyFetchBalances {
+        url: String,
+        token: String,
+    },
+    ThornKeyConnect {
+        url: String,
+        token: String,
+        relay_url: String,
+        display_name: String,
+    },
 }
 
 pub struct MeduWireApp {
@@ -231,6 +248,10 @@ pub struct MeduWireApp {
     use_manual_r2_urls: bool,
     file_error: Option<String>,
     settings_name_input: String,
+    thornkey_url_input: String,
+    thornkey_token_input: String,
+    thornkey_address: Option<String>,
+    thornkey_balances: Vec<(String, String)>,
 }
 
 /// Format a UNIX timestamp (seconds) strictly in UTC (`YYYY-MM-DD HH:MM:SS UTC`).
@@ -386,7 +407,7 @@ impl MeduWireApp {
                                         &display_name,
                                     ) {
                                         Ok(client) => {
-                                            connect_and_pump(client, c_arc, u_tx, e_ctx).await;
+                                            connect_and_pump(client, c_arc, u_tx, e_ctx.clone()).await;
                                         }
                                         Err(e) => {
                                             let _ = u_tx.send(UiEvent::Error(e.to_string()));
@@ -419,7 +440,7 @@ impl MeduWireApp {
                                         sig_hex.as_deref(),
                                     ) {
                                         Ok(client) => {
-                                            connect_and_pump(client, c_arc, u_tx, e_ctx).await;
+                                            connect_and_pump(client, c_arc, u_tx, e_ctx.clone()).await;
                                         }
                                         Err(e) => {
                                             let _ = u_tx.send(UiEvent::Error(e.to_string()));
@@ -457,7 +478,7 @@ impl MeduWireApp {
                                         .unwrap_or_else(|| "Anon".to_string());
                                     match MessengerClient::init_local(storage, &relay_url, &saved_name) {
                                         Ok(client) => {
-                                            connect_and_pump(client, c_arc, u_tx, e_ctx).await;
+                                            connect_and_pump(client, c_arc, u_tx, e_ctx.clone()).await;
                                         }
                                         Err(e) => {
                                             let _ = u_tx.send(UiEvent::Error(e.to_string()));
@@ -954,6 +975,100 @@ impl MeduWireApp {
                             }
                         });
                     }
+                    BackendCmd::ThornKeyFetchBalances { url, token } => {
+                        bg_handle.spawn(async move {
+                            match meduwire_coating_thornkey::ThornKeyLoopbackClient::new(&url, &token) {
+                                Ok(tk) => match tk.get_balances().await {
+                                    Ok(b) => {
+                                        let balances = b
+                                            .tokens
+                                            .into_iter()
+                                            .map(|t| {
+                                                let amt = t.formatted.unwrap_or_else(|| "0".into());
+                                                (t.symbol, amt)
+                                            })
+                                            .collect();
+                                        let _ = u_tx.send(UiEvent::ThornKeyBalancesLoaded {
+                                            address: b.address,
+                                            balances,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = u_tx.send(UiEvent::Error(e));
+                                    }
+                                },
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
+                    BackendCmd::ThornKeyConnect {
+                        url,
+                        token,
+                        relay_url,
+                        display_name,
+                    } => {
+                        bg_handle.spawn(async move {
+                            let tk = match meduwire_coating_thornkey::ThornKeyLoopbackClient::new(&url, &token) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                    e_ctx.request_repaint();
+                                    return;
+                                }
+                            };
+                            let address = match tk.get_address().await {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                    e_ctx.request_repaint();
+                                    return;
+                                }
+                            };
+                            match Storage::open(DEFAULT_DB_PATH) {
+                                Ok(storage) => {
+                                    let name = if display_name.trim().is_empty() {
+                                        "Starknet User".to_string()
+                                    } else {
+                                        display_name
+                                    };
+                                    match MessengerClient::init_starknet(
+                                        storage,
+                                        &relay_url,
+                                        &name,
+                                        &address,
+                                        None,
+                                    ) {
+                                        Ok(mut client) => {
+                                            if let Err(e) = tk.sign_device_cert(&mut client.cert).await {
+                                                let _ = u_tx.send(UiEvent::Error(e));
+                                                e_ctx.request_repaint();
+                                                return;
+                                            }
+                                            if let Err(e) = client.save_local_cert() {
+                                                let _ = u_tx.send(UiEvent::Error(e.to_string()));
+                                                e_ctx.request_repaint();
+                                                return;
+                                            }
+                                            let _ = u_tx.send(UiEvent::ThornKeySignedIn {
+                                                address: address.clone(),
+                                            });
+                                            connect_and_pump(client, c_arc, u_tx, e_ctx.clone()).await;
+                                        }
+                                        Err(e) => {
+                                            let _ = u_tx.send(UiEvent::Error(e.to_string()));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e.to_string()));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
                 }
             }
         });
@@ -1016,6 +1131,11 @@ impl MeduWireApp {
             use_manual_r2_urls: false,
             file_error: None,
             settings_name_input: String::new(),
+            thornkey_url_input: std::env::var("THORNKEY_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:4312".to_string()),
+            thornkey_token_input: std::env::var("THORNKEY_TOKEN").unwrap_or_default(),
+            thornkey_address: None,
+            thornkey_balances: Vec::new(),
         }
     }
 
@@ -1225,6 +1345,15 @@ impl MeduWireApp {
                 }
                 UiEvent::HostedRoomsLoaded(list) => {
                     self.hosted_rooms = list;
+                }
+                UiEvent::ThornKeyBalancesLoaded { address, balances } => {
+                    self.thornkey_address = Some(address);
+                    self.thornkey_balances = balances;
+                }
+                UiEvent::ThornKeySignedIn { address } => {
+                    self.thornkey_address = Some(address.clone());
+                    self.status_banner = Some(format!("Signed in via ThornKey (0x02): {address}"));
+                    self.show_settings_modal = false;
                 }
                 UiEvent::LoggedOut => {
                     self.onboarded = false;
@@ -2223,6 +2352,49 @@ impl MeduWireApp {
                         if ui.button("Copy Backup Blob to Clipboard").clicked() {
                             ui.output_mut(|o| o.copied_text = blob.clone());
                         }
+                    }
+
+                    ui.separator();
+                    ui.label(egui::RichText::new("ThornKey Coating (0x02 Starknet Loopback)").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.thornkey_url_input)
+                            .hint_text("http://127.0.0.1:4312")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.thornkey_token_input)
+                            .password(true)
+                            .hint_text("Bearer token from @heretic-city/thornkey-loopback")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Fetch Balances").clicked() {
+                            let _ = self.cmd_tx.send(BackendCmd::ThornKeyFetchBalances {
+                                url: self.thornkey_url_input.clone(),
+                                token: self.thornkey_token_input.clone(),
+                            });
+                        }
+                        if ui.button("Sign In with ThornKey (0x02)").clicked() {
+                            self.status_banner =
+                                Some("Waiting for ThornKey SNIP-12 approval...".into());
+                            let _ = self.cmd_tx.send(BackendCmd::ThornKeyConnect {
+                                url: self.thornkey_url_input.clone(),
+                                token: self.thornkey_token_input.clone(),
+                                relay_url: self.relay_url.clone(),
+                                display_name: self.settings_name_input.clone(),
+                            });
+                        }
+                    });
+                    if let Some(addr) = &self.thornkey_address {
+                        ui.label(egui::RichText::new(format!("ThornKey: {addr}")).small());
+                    }
+                    if !self.thornkey_balances.is_empty() {
+                        let summary: Vec<String> = self
+                            .thornkey_balances
+                            .iter()
+                            .map(|(sym, amt)| format!("{sym}: {amt}"))
+                            .collect();
+                        ui.label(egui::RichText::new(summary.join(" · ")).small());
                     }
 
                     ui.separator();

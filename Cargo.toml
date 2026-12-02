@@ -8,6 +8,7 @@ members = [
     "crates/meduwire-cli",
     "crates/meduwire-gui",
     "crates/meduwire-wasm",
+    "crates/meduwire-coating-thornkey",
 ]
 
 [workspace.package]

@@ -11,6 +11,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut name = "Anon".to_string();
     let mut starknet_addr: Option<String> = None;
     let mut starknet_sig: Option<String> = None;
+    let mut thornkey_url: Option<String> = std::env::var("THORNKEY_URL").ok();
+    let mut thornkey_token: Option<String> = std::env::var("THORNKEY_TOKEN").ok();
     let mut export_challenge = false;
     let mut sign_manifest_path: Option<String> = None;
     let mut sign_manifest_out: Option<String> = None;
@@ -40,6 +42,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--sig" => {
                 if let Some(val) = args.next() {
                     starknet_sig = Some(val);
+                }
+            }
+            "--thornkey-url" => {
+                if let Some(val) = args.next() {
+                    thornkey_url = Some(val);
+                }
+            }
+            "--thornkey-token" => {
+                if let Some(val) = args.next() {
+                    thornkey_token = Some(val);
                 }
             }
             "export-snip12-challenge" | "--export-snip12-challenge" => {
@@ -88,8 +100,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("============================================================");
 
     let storage = Storage::open(&db_path)?;
+    let thornkey_client = match (thornkey_url.as_deref(), thornkey_token.as_deref()) {
+        (Some(u), Some(t)) if !u.trim().is_empty() && !t.trim().is_empty() => {
+            Some(meduwire_coating_thornkey::ThornKeyLoopbackClient::new(u, t)?)
+        }
+        _ => None,
+    };
+
     let mut client = if let Some(addr) = starknet_addr.as_deref() {
         MessengerClient::init_starknet(storage, &relay_url, &name, addr, starknet_sig.as_deref())?
+    } else if let Some(ref tk) = thornkey_client {
+        let addr = tk.get_address().await?;
+        println!("  ThornKey: {} ({})", tk.base_url(), addr);
+        let mut c = MessengerClient::init_starknet(storage, &relay_url, &name, &addr, None)?;
+        if c.cert.wallet_signature.is_empty() {
+            println!("  Requesting ThornKey SNIP-12 approval...");
+            tk.sign_device_cert(&mut c.cert).await?;
+            c.save_local_cert()?;
+        }
+        c
     } else {
         MessengerClient::init_local(storage, &relay_url, &name)?
     };
@@ -605,6 +634,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             }
                         }
                         _ => println!("Usage: /room <create <name> [free|paid|nft_gated] | join <id_hex> [name] | send <id_hex> <msg> | leave <id_hex>>"),
+                    }
+                } else if line == "/wallet" {
+                    if let Some(ref tk) = thornkey_client {
+                        match tk.get_balances().await {
+                            Ok(b) => {
+                                println!("[ThornKey] Address: {}", b.address);
+                                for t in b.tokens {
+                                    let amt = t.formatted.as_deref().unwrap_or("0");
+                                    println!("  {}: {}", t.symbol, amt);
+                                }
+                            }
+                            Err(e) => println!("[-] ThornKey balance error: {e}"),
+                        }
+                    } else {
+                        println!("[-] ThornKey coating not connected. Pass --thornkey-url & --thornkey-token (or THORNKEY_URL/THORNKEY_TOKEN).");
                     }
                 } else if line.starts_with("/toggle ") {
                     println!("Usage: /toggle <burn|utc>");

@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 use meduwire_crypto::{
-    derive_local_address, derive_room_id, sign_local_cert, DeviceCert, DeviceKeyPair, GateRule,
-    RoomChatPayload, RoomDirectoryEntry, RoomMetadata, RoomTier, SenderKeyDistribution,
-    SenderKeyState, SN_MAIN,
+    build_snip12_typed_data_json, derive_local_address, derive_room_id, parse_starknet_felt_be,
+    sign_local_cert, DeviceCert, DeviceKeyPair, GateRule, RoomChatPayload, RoomDirectoryEntry,
+    RoomMetadata, RoomTier, SenderKeyDistribution, SenderKeyState, AUTH_TYPE_STARKNET, SN_MAIN,
 };
 use meduwire_protocol::{
     Frame, MSG_AUTH_CHALLENGE, MSG_AUTH_RESPONSE, MSG_ROOM_JOIN, MSG_ROOM_KEY_DIST,
@@ -77,7 +77,49 @@ impl WasmClientCore {
     }
 
     pub fn routing_id_hex(&self) -> String {
-        hex::encode(self.routing_id())
+        self.routing_id().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn prepare_starknet_auth_json(
+        &mut self,
+        starknet_address_hex: &str,
+        now_secs: u64,
+    ) -> Result<String, String> {
+        let addr = parse_starknet_felt_be(starknet_address_hex)?;
+        self.starknet_address = addr;
+        self.cert.auth_type = AUTH_TYPE_STARKNET;
+        self.cert.starknet_address = addr;
+        self.cert.issued_at = now_secs;
+        self.cert.expires_at = now_secs + 30 * 86_400;
+        self.cert.wallet_signature.clear();
+        Ok(build_snip12_typed_data_json(&self.cert).to_string())
+    }
+
+    pub fn complete_starknet_auth(&mut self, sig_json: &str) -> Result<(), String> {
+        let val: serde_json::Value =
+            serde_json::from_str(sig_json).map_err(|e| format!("invalid signature JSON: {e}"))?;
+        let mut felts = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "signature array elements must be strings".to_string())?;
+                felts.push(parse_starknet_felt_be(s)?);
+            }
+        } else if let (Some(r), Some(s)) = (
+            val.get("r").and_then(|v| v.as_str()),
+            val.get("s").and_then(|v| v.as_str()),
+        ) {
+            felts.push(parse_starknet_felt_be(r)?);
+            felts.push(parse_starknet_felt_be(s)?);
+        } else {
+            return Err("signature JSON must be string[] or { r, s }".to_string());
+        }
+        if felts.is_empty() {
+            return Err("empty Starknet signature".to_string());
+        }
+        self.cert.wallet_signature = felts;
+        Ok(())
     }
 
     pub fn build_create_or_join_frames(
@@ -287,6 +329,24 @@ impl WasmMeduWireClient {
         self.core.borrow().routing_id_hex()
     }
 
+    pub fn prepare_starknet_auth_json(
+        &self,
+        starknet_address_hex: &str,
+        now_secs: f64,
+    ) -> Result<String, JsValue> {
+        self.core
+            .borrow_mut()
+            .prepare_starknet_auth_json(starknet_address_hex, now_secs as u64)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn complete_starknet_auth(&self, sig_json: &str) -> Result<(), JsValue> {
+        self.core
+            .borrow_mut()
+            .complete_starknet_auth(sig_json)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     pub fn poll_event_json(&self) -> String {
         self.core
             .borrow_mut()
@@ -436,5 +496,16 @@ mod tests {
             WasmEvent::RoomMessage { plaintext, .. } => assert_eq!(plaintext, "Hello from WebGL!"),
             other => panic!("expected RoomMessage, got {other:?}"),
         }
+
+        let td_json = alice
+            .prepare_starknet_auth_json("0x0123456789abcdef", 1_796_000_000)
+            .unwrap();
+        let td: serde_json::Value = serde_json::from_str(&td_json).unwrap();
+        assert_eq!(td["primaryType"], "DeviceCert");
+        alice
+            .complete_starknet_auth(r#"["0x1111","0x2222"]"#)
+            .unwrap();
+        assert_eq!(alice.cert.auth_type, AUTH_TYPE_STARKNET);
+        assert_eq!(alice.cert.wallet_signature.len(), 2);
     }
 }

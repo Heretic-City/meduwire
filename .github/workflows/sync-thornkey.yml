@@ -1,0 +1,53 @@
+name: Sync ThornKey Coating Bundle
+
+on:
+  repository_dispatch:
+    types: [thornkey-coating-updated, thornkey-release]
+  schedule:
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+    inputs:
+      download_url:
+        description: "Direct URL to thornkey-coating.js release asset"
+        required: false
+        default: "https://github.com/Heretic-City/thornkey/releases/download/coating-latest/thornkey-coating.js"
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout MeduWire
+        uses: actions/checkout@v4
+
+      - name: Download thornkey-coating.js
+        env:
+          ASSET_URL: ${{ github.event.client_payload.asset_url }}
+          DISPATCH_URL: ${{ github.event.client_payload.download_url }}
+          INPUT_URL: ${{ github.event.inputs.download_url }}
+          EXPECTED_SHA: ${{ github.event.client_payload.sha256 }}
+        run: |
+          URL="${ASSET_URL:-${DISPATCH_URL:-$INPUT_URL}}"
+          if [ -z "$URL" ]; then
+            URL="https://github.com/Heretic-City/thornkey/releases/download/coating-latest/thornkey-coating.js"
+          fi
+          mkdir -p www/coatings
+          curl -fsSL "$URL" -o www/coatings/thornkey.js
+          test -s www/coatings/thornkey.js
+          if [ -n "$EXPECTED_SHA" ]; then
+            echo "$EXPECTED_SHA  www/coatings/thornkey.js" | sha256sum -c -
+          fi
+
+      - name: Commit updated coating bundle
+        run: |
+          if git diff --quiet www/coatings/thornkey.js; then
+            echo "www/coatings/thornkey.js is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add www/coatings/thornkey.js
+          git commit -m "chore(coating): sync www/coatings/thornkey.js from ThornKey release"
+          git push
