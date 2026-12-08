@@ -192,9 +192,19 @@ pub struct ThornKeyStatus {
     pub has_vault: bool,
     pub unlocked: bool,
     #[serde(default)]
+    pub deployed: bool,
+    #[serde(default)]
     pub address: Option<String>,
     #[serde(default)]
     pub vault_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployAccountResult {
+    pub transaction_hash: String,
+    pub contract_address: String,
+    pub already_deployed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -396,6 +406,25 @@ impl ThornKeyLoopbackClient {
         val.as_str()
             .map(|s| s.to_string())
             .ok_or_else(|| "thornkey_exportBackup did not return string".to_string())
+    }
+
+    pub async fn is_deployed(&self) -> Result<bool, String> {
+        let val = self.rpc_call("thornkey_isDeployed", json!({})).await?;
+        val.as_bool()
+            .ok_or_else(|| "thornkey_isDeployed did not return boolean".to_string())
+    }
+
+    pub async fn deploy_account(
+        &self,
+        wait_for_acceptance: bool,
+    ) -> Result<DeployAccountResult, String> {
+        let val = self
+            .rpc_call(
+                "thornkey_deployAccount",
+                json!({ "waitForAcceptance": wait_for_acceptance }),
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| format!("invalid deployAccount result: {e}"))
     }
 
     pub async fn get_address(&self) -> Result<String, String> {

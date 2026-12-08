@@ -149,7 +149,17 @@ if (!guiManaged) {
           const hasVault = await vault.hasVault();
           const unlocked = vault.isUnlocked();
           const address = unlocked ? await signer.getAddress() : null;
-          result = { hasVault, unlocked, address, vaultFile };
+          const deployed = unlocked ? await signer.isDeployed().catch(() => false) : false;
+          result = { hasVault, unlocked, deployed, address, vaultFile };
+          break;
+        }
+        case "thornkey_isDeployed": {
+          result = await signer.isDeployed();
+          break;
+        }
+        case "thornkey_deployAccount": {
+          const waitForAcceptance = Boolean(params.waitForAcceptance ?? true);
+          result = await signer.deployAccount({ waitForAcceptance });
           break;
         }
         case "thornkey_createVault": {

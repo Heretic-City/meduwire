@@ -92,6 +92,10 @@ enum UiEvent {
         sha256: String,
         path: std::path::PathBuf,
     },
+    MediaDownloadFailed {
+        sha256: String,
+        error: String,
+    },
     MediaSent {
         target: [u8; 32],
         is_room: bool,
@@ -110,7 +114,12 @@ enum UiEvent {
         token: String,
         has_vault: bool,
         unlocked: bool,
+        deployed: bool,
         address: Option<String>,
+    },
+    ThornKeyDeployed {
+        address: String,
+        tx_hash: String,
     },
     ThornKeyLocked,
     ThornKeyBackupExported(String),
@@ -217,6 +226,10 @@ enum BackendCmd {
         token: String,
         backup_passphrase: String,
     },
+    ThornKeyDeployAccount {
+        url: String,
+        token: String,
+    },
     ThornKeyConnect {
         url: String,
         token: String,
@@ -301,6 +314,8 @@ pub struct MeduWireApp {
     thornkey_daemon_ready: bool,
     thornkey_has_vault: bool,
     thornkey_unlocked: bool,
+    thornkey_deployed: bool,
+    thornkey_deploying: bool,
     thornkey_pass_input: String,
     thornkey_import_pk_input: String,
     thornkey_import_mode: bool,
@@ -309,6 +324,8 @@ pub struct MeduWireApp {
     thornkey_error: Option<String>,
     thornkey_child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
     downloaded_media: std::collections::HashMap<String, std::path::PathBuf>,
+    downloading_media: std::collections::HashSet<String>,
+    media_errors: std::collections::HashMap<String, String>,
     image_textures: std::collections::HashMap<String, Option<egui::TextureHandle>>,
 }
 
@@ -364,20 +381,24 @@ fn render_media_attachment(
     env: meduwire_crypto::MediaEnvelope,
     text_color: egui::Color32,
     downloaded_media: &std::collections::HashMap<String, std::path::PathBuf>,
+    downloading_media: &mut std::collections::HashSet<String>,
+    media_errors: &mut std::collections::HashMap<String, String>,
     image_textures: &mut std::collections::HashMap<String, Option<egui::TextureHandle>>,
     cmd_tx: &mpsc::Sender<BackendCmd>,
     status_banner: &mut Option<String>,
 ) {
     ui.vertical(|ui| {
+        let label_resp = ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!("📎 {} ({} B)", env.filename, env.byte_len))
+                    .color(text_color)
+                    .underline(),
+            )
+            .wrap()
+            .sense(egui::Sense::click()),
+        );
+        ui.add_space(3.0);
         ui.horizontal(|ui| {
-            let label_resp = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("📎 {} ({} B)", env.filename, env.byte_len))
-                        .color(text_color)
-                        .underline(),
-                )
-                .sense(egui::Sense::click()),
-            );
             if let Some(local_path) = downloaded_media.get(&env.sha256) {
                 if label_resp
                     .on_hover_text(format!("Click to open {}", local_path.display()))
@@ -391,17 +412,28 @@ fn render_media_attachment(
                 if ui.small_button("Open Folder").clicked() {
                     open_path_in_os(local_path, true);
                 }
+            } else if downloading_media.contains(&env.sha256) {
+                ui.label(
+                    egui::RichText::new("Downloading & decrypting...")
+                        .small()
+                        .color(text_color.linear_multiply(0.8)),
+                );
             } else {
                 if label_resp
                     .on_hover_text("Click to download & decrypt")
                     .clicked()
-                    || ui.small_button("Download & Decrypt").clicked()
+                    || ui.small_button("⬇ Download & Decrypt").clicked()
                 {
+                    media_errors.remove(&env.sha256);
+                    downloading_media.insert(env.sha256.clone());
                     *status_banner = Some(format!("Downloading & decrypting '{}'...", env.filename));
                     let _ = cmd_tx.send(BackendCmd::DownloadMedia(env.clone()));
                 }
             }
         });
+        if let Some(err) = media_errors.get(&env.sha256) {
+            ui.label(egui::RichText::new(err).small().color(egui::Color32::from_rgb(255, 110, 110)));
+        }
 
         if let Some(local_path) = downloaded_media.get(&env.sha256) {
             if !image_textures.contains_key(&env.sha256) {
@@ -982,6 +1014,10 @@ impl MeduWireApp {
                                     let _ = u_tx.send(UiEvent::MediaDecrypted { sha256: sha, path });
                                 }
                                 Err(e) => {
+                                    let _ = u_tx.send(UiEvent::MediaDownloadFailed {
+                                        sha256: sha,
+                                        error: e.clone(),
+                                    });
                                     let _ = u_tx.send(UiEvent::Error(e));
                                 }
                             }
@@ -1292,6 +1328,7 @@ impl MeduWireApp {
                                         token: active_token,
                                         has_vault: st.has_vault,
                                         unlocked: st.unlocked,
+                                        deployed: st.deployed,
                                         address: st.address.clone(),
                                     });
                                     if st.unlocked {
@@ -1339,11 +1376,13 @@ impl MeduWireApp {
                             };
                             match res {
                                 Ok(address) => {
+                                    let deployed = tk.is_deployed().await.unwrap_or(false);
                                     let _ = u_tx.send(UiEvent::ThornKeyStatusLoaded {
                                         url: url.clone(),
                                         token: token.clone(),
                                         has_vault: true,
                                         unlocked: true,
+                                        deployed,
                                         address: Some(address.clone()),
                                     });
                                     if let Ok(b) = tk.get_balances().await {
@@ -1407,11 +1446,13 @@ impl MeduWireApp {
                             };
                             match tk.unlock(&passphrase).await {
                                 Ok(address) => {
+                                    let deployed = tk.is_deployed().await.unwrap_or(false);
                                     let _ = u_tx.send(UiEvent::ThornKeyStatusLoaded {
                                         url: url.clone(),
                                         token: token.clone(),
                                         has_vault: true,
                                         unlocked: true,
+                                        deployed,
                                         address: Some(address.clone()),
                                     });
                                     if let Ok(b) = tk.get_balances().await {
@@ -1489,6 +1530,40 @@ impl MeduWireApp {
                             e_ctx.request_repaint();
                         });
                     }
+                    BackendCmd::ThornKeyDeployAccount { url, token } => {
+                        bg_handle.spawn(async move {
+                            match meduwire_coating_thornkey::ThornKeyLoopbackClient::new(&url, &token) {
+                                Ok(tk) => match tk.deploy_account(true).await {
+                                    Ok(res) => {
+                                        let _ = u_tx.send(UiEvent::ThornKeyDeployed {
+                                            address: res.contract_address,
+                                            tx_hash: res.transaction_hash,
+                                        });
+                                        if let Ok(b) = tk.get_balances().await {
+                                            let balances = b
+                                                .tokens
+                                                .into_iter()
+                                                .map(|t| (t.symbol, t.formatted.unwrap_or_else(|| "0".into())))
+                                                .collect();
+                                            let _ = u_tx.send(UiEvent::ThornKeyBalancesLoaded {
+                                                address: b.address,
+                                                balances,
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = u_tx.send(UiEvent::Error(format!(
+                                            "Deploy account failed: {e}"
+                                        )));
+                                    }
+                                },
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
                     BackendCmd::ThornKeyFetchBalances { url, token } => {
                         bg_handle.spawn(async move {
                             match meduwire_coating_thornkey::ThornKeyLoopbackClient::new(&url, &token) {
@@ -1541,6 +1616,45 @@ impl MeduWireApp {
                                     return;
                                 }
                             };
+                            if !tk.is_deployed().await.unwrap_or(false) {
+                                let has_gas = tk
+                                    .get_balances()
+                                    .await
+                                    .map(|b| {
+                                        b.tokens.iter().any(|t| {
+                                            (t.symbol == "STRK" || t.symbol == "ETH")
+                                                && t.formatted
+                                                    .as_deref()
+                                                    .and_then(|s| s.parse::<f64>().ok())
+                                                    .unwrap_or(0.0)
+                                                    > 0.0
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if has_gas {
+                                    match tk.deploy_account(true).await {
+                                        Ok(res) => {
+                                            let _ = u_tx.send(UiEvent::ThornKeyDeployed {
+                                                address: res.contract_address,
+                                                tx_hash: res.transaction_hash,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = u_tx.send(UiEvent::Error(format!(
+                                                "Auto-deploy failed: {e}"
+                                            )));
+                                            e_ctx.request_repaint();
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    let _ = u_tx.send(UiEvent::Error(format!(
+                                        "Account {address} is not deployed on Starknet Mainnet yet. Send ~0.5 STRK to this address, then click Deploy Account or Sign In 0x02."
+                                    )));
+                                    e_ctx.request_repaint();
+                                    return;
+                                }
+                            }
                             match Storage::open(DEFAULT_DB_PATH) {
                                 Ok(storage) => {
                                     let name = if display_name.trim().is_empty() {
@@ -1671,6 +1785,8 @@ impl MeduWireApp {
             thornkey_daemon_ready: false,
             thornkey_has_vault: false,
             thornkey_unlocked: false,
+            thornkey_deployed: false,
+            thornkey_deploying: false,
             thornkey_pass_input: String::new(),
             thornkey_import_pk_input: String::new(),
             thornkey_import_mode: false,
@@ -1679,6 +1795,8 @@ impl MeduWireApp {
             thornkey_error: None,
             thornkey_child,
             downloaded_media: std::collections::HashMap::new(),
+            downloading_media: std::collections::HashSet::new(),
+            media_errors: std::collections::HashMap::new(),
             image_textures: std::collections::HashMap::new(),
         }
     }
@@ -1694,6 +1812,7 @@ impl MeduWireApp {
                     self.onboarding_error = Some(msg.clone());
                     self.thornkey_error = Some(msg);
                     self.thornkey_daemon_starting = false;
+                    self.thornkey_deploying = false;
                 }
                 UiEvent::ClientReady {
                     invite_uri,
@@ -1765,7 +1884,13 @@ impl MeduWireApp {
                 }
                 UiEvent::MediaDecrypted { sha256, path } => {
                     self.status_banner = Some(format!("Decrypted & saved to {}", path.display()));
+                    self.downloading_media.remove(&sha256);
+                    self.media_errors.remove(&sha256);
                     self.downloaded_media.insert(sha256, path);
+                }
+                UiEvent::MediaDownloadFailed { sha256, error } => {
+                    self.downloading_media.remove(&sha256);
+                    self.media_errors.insert(sha256, error);
                 }
                 UiEvent::MediaSent {
                     target,
@@ -1909,6 +2034,7 @@ impl MeduWireApp {
                     token,
                     has_vault,
                     unlocked,
+                    deployed,
                     address,
                 } => {
                     self.thornkey_url_input = url;
@@ -1917,10 +2043,23 @@ impl MeduWireApp {
                     self.thornkey_daemon_ready = true;
                     self.thornkey_has_vault = has_vault;
                     self.thornkey_unlocked = unlocked;
+                    self.thornkey_deployed = deployed;
+                    self.thornkey_deploying = false;
                     self.thornkey_address = address;
                     self.thornkey_error = None;
                     self.thornkey_pass_input.clear();
                     self.thornkey_import_pk_input.clear();
+                }
+                UiEvent::ThornKeyDeployed { address, tx_hash } => {
+                    self.thornkey_deployed = true;
+                    self.thornkey_deploying = false;
+                    self.thornkey_error = None;
+                    let note = if tx_hash.is_empty() {
+                        format!("ThornKey account {address} is already deployed.")
+                    } else {
+                        format!("Deployed ThornKey account! Tx: {tx_hash}")
+                    };
+                    self.status_banner = Some(note);
                 }
                 UiEvent::ThornKeyLocked => {
                     self.thornkey_unlocked = false;
@@ -2559,6 +2698,8 @@ impl MeduWireApp {
                                                     env,
                                                     egui::Color32::WHITE,
                                                     &self.downloaded_media,
+                                                    &mut self.downloading_media,
+                                                    &mut self.media_errors,
                                                     &mut self.image_textures,
                                                     &self.cmd_tx,
                                                     &mut self.status_banner,
@@ -2714,7 +2855,8 @@ impl MeduWireApp {
                                     egui::Layout::left_to_right(egui::Align::Min)
                                 };
                                 ui.with_layout(layout, |ui| {
-                                    let resp = egui::Frame::none()
+                                    let is_media = meduwire_crypto::MediaEnvelope::from_wire_text(&msg.text).is_some();
+                                    let frame_resp = egui::Frame::none()
                                         .fill(bubble_color)
                                         .rounding(egui::Rounding::same(8.0))
                                         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
@@ -2737,6 +2879,8 @@ impl MeduWireApp {
                                 env,
                                 text_color,
                                 &self.downloaded_media,
+                                &mut self.downloading_media,
+                                &mut self.media_errors,
                                 &mut self.image_textures,
                                 &self.cmd_tx,
                                 &mut self.status_banner,
@@ -2748,9 +2892,8 @@ impl MeduWireApp {
                         }
                                             });
                                         })
-                                        .response
-                                        .interact(egui::Sense::click());
-                                    if self.burn_on_tap && resp.clicked() {
+                                        .response;
+                                    if self.burn_on_tap && !is_media && frame_resp.interact(egui::Sense::click()).clicked() {
                                         burned_idx = Some(m_idx);
                                     }
                                 });
@@ -3179,7 +3322,7 @@ impl MeduWireApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_min_width(380.0);
-                    ui.label("Local File Path:");
+                    ui.label("Local File Path (or drag & drop a file into MeduWire):");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.file_path_input)
                             .hint_text("C:\\path\\to\\image.png")
@@ -3407,6 +3550,29 @@ impl MeduWireApp {
                     ui.output_mut(|o| o.copied_text = addr.clone());
                 }
             });
+            if self.thornkey_deployed {
+                ui.label(
+                    egui::RichText::new("● Deployed (Starknet Mainnet)")
+                        .small()
+                        .color(egui::Color32::from_rgb(50, 205, 50)),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("● Not Deployed (fund STRK, then Deploy)")
+                        .small()
+                        .color(egui::Color32::from_rgb(235, 180, 40)),
+                );
+                if self.thornkey_deploying {
+                    ui.label(egui::RichText::new("Deploying account on-chain...").small().weak());
+                } else if ui.small_button("Deploy Account (On-Chain)").clicked() {
+                    self.thornkey_deploying = true;
+                    self.thornkey_error = None;
+                    let _ = self.cmd_tx.send(BackendCmd::ThornKeyDeployAccount {
+                        url: self.thornkey_url_input.clone(),
+                        token: self.thornkey_token_input.clone(),
+                    });
+                }
+            }
         }
 
         ui.add_space(6.0);
@@ -3548,6 +3714,20 @@ impl eframe::App for MeduWireApp {
         if !self.onboarded {
             self.render_onboarding(ctx);
         } else {
+            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            if let Some(file) = dropped.into_iter().find(|f| f.path.is_some()) {
+                if let Some(path) = file.path {
+                    if path.is_file()
+                        && (self.selected_contact.is_some()
+                            || self.selected_room.is_some()
+                            || self.show_file_modal)
+                    {
+                        self.file_path_input = path.to_string_lossy().to_string();
+                        self.file_error = None;
+                        self.show_file_modal = true;
+                    }
+                }
+            }
             self.render_sidebar(ctx);
             self.render_thornkey_panel(ctx);
             self.render_chat_pane(ctx);

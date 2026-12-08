@@ -48,12 +48,14 @@ pub async fn upload_encrypted_media(
         .to_string();
     let mime_type = guess_mime(file_path).to_string();
 
+    let parsed_put = reqwest::Url::parse(presigned_put_url.trim())
+        .map_err(|e| format!("Invalid R2 PUT URL '{}': {e}", presigned_put_url.trim()))?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
-        .put(presigned_put_url)
+        .put(parsed_put)
         .header("Content-Type", "application/octet-stream")
         .body(blob.ciphertext)
         .send()
@@ -91,12 +93,14 @@ pub async fn upload_encrypted_media_via_gateway(
     let mime_type = guess_mime(file_path).to_string();
 
     let endpoint = format!("{}/v1/upload", gateway_url.trim().trim_end_matches('/'));
+    let parsed_endpoint = reqwest::Url::parse(&endpoint)
+        .map_err(|e| format!("Invalid R2 gateway URL '{endpoint}': {e}"))?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client
-        .post(&endpoint)
+        .post(parsed_endpoint)
         .header("Content-Type", "application/octet-stream")
         .body(blob.ciphertext);
     if let Some(tok) = upload_token.map(str::trim).filter(|t| !t.is_empty()) {
