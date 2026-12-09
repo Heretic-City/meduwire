@@ -1,0 +1,17 @@
+[package]
+name = "meduwire-coating-sweepstakes"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Sweepstakes & Game of Shai capability coating for MeduWire + ThornKey (0.50 sXRP)"
+
+[dependencies]
+meduwire-coating-thornkey = { path = "../meduwire-coating-thornkey" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha3 = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

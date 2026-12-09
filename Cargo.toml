@@ -9,6 +9,7 @@ members = [
     "crates/meduwire-gui",
     "crates/meduwire-wasm",
     "crates/meduwire-coating-thornkey",
+    "crates/meduwire-coating-sweepstakes",
 ]
 
 [workspace.package]

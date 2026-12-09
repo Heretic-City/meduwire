@@ -635,6 +635,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         }
                         _ => println!("Usage: /room <create <name> [free|paid|nft_gated] | join <id_hex> [name] | send <id_hex> <msg> | leave <id_hex>>"),
                     }
+                } else if line == "/pro" {
+                    let rid_hex = hex::encode(client.routing_id());
+                    let billing_url = std::env::var("MEDUWIRE_BILLING_URL")
+                        .unwrap_or_else(|_| meduwire_cli::DEFAULT_BILLING_URL.to_string());
+                    match meduwire_cli::fetch_pro_entitlement(&billing_url, &rid_hex).await {
+                        Ok(ent) if ent.active => {
+                            println!("[Pro] Plan: {} (active)", ent.plan);
+                        }
+                        Ok(_) => {
+                            println!("[Pro] Current plan: free");
+                            match meduwire_cli::create_pro_checkout_url(&billing_url, &rid_hex).await {
+                                Ok(url) => println!("  Upgrade ($7.99/mo): {}", url),
+                                Err(e) => println!("  Checkout unavailable: {e}"),
+                            }
+                        }
+                        Err(e) => println!("[-] Pro status check failed: {e}"),
+                    }
                 } else if line == "/wallet" {
                     if let Some(ref tk) = thornkey_client {
                         match tk.get_balances().await {

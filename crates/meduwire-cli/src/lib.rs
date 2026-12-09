@@ -1,7 +1,12 @@
+pub mod billing;
 pub mod client;
 pub mod updater;
 pub mod media;
 
+pub use billing::{
+    create_pro_checkout_url, create_pro_portal_url, fetch_pro_entitlement, ProEntitlement,
+    DEFAULT_BILLING_URL,
+};
 pub use client::{ClientEvent, MessengerClient};
 pub use updater::{check_for_updates, ReleaseManifest, UpdateCheckResult, DEFAULT_MANIFEST_URL};
 pub use media::{

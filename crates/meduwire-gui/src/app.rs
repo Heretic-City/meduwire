@@ -123,6 +123,13 @@ enum UiEvent {
     },
     ThornKeyLocked,
     ThornKeyBackupExported(String),
+    ProStatusLoaded {
+        active: bool,
+        plan: String,
+    },
+    OpenExternalUrl(String),
+    SweepstakesStatusLoaded(meduwire_coating_sweepstakes::SweepstakesStatus),
+    SweepstakesPurchased(String),
     SettingsRestored(meduwire_storage::BackupUiSettings),
     LoggedOut,
 }
@@ -230,6 +237,31 @@ enum BackendCmd {
         url: String,
         token: String,
     },
+    CheckProStatus {
+        billing_url: String,
+        routing_id_hex: String,
+    },
+    UpgradeToPro {
+        billing_url: String,
+        routing_id_hex: String,
+    },
+    OpenBillingPortal {
+        billing_url: String,
+        routing_id_hex: String,
+    },
+    FetchSweepstakesStatus {
+        sweepstakes_contract: String,
+        game_contract: String,
+        player_address: String,
+    },
+    BuySweepstakesLots {
+        url: String,
+        token: String,
+        sweepstakes_contract: String,
+        game_contract: String,
+        player_address: String,
+        count: u64,
+    },
     ThornKeyConnect {
         url: String,
         token: String,
@@ -327,6 +359,13 @@ pub struct MeduWireApp {
     downloading_media: std::collections::HashSet<String>,
     media_errors: std::collections::HashMap<String, String>,
     image_textures: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    pro_active: bool,
+    pro_plan: String,
+    billing_url_input: String,
+    sweepstakes_contract_input: String,
+    gos_contract_input: String,
+    show_sweepstakes_contracts: bool,
+    sweepstakes_status: Option<meduwire_coating_sweepstakes::SweepstakesStatus>,
 }
 
 fn default_downloads_dir() -> std::path::PathBuf {
@@ -1564,6 +1603,145 @@ impl MeduWireApp {
                             e_ctx.request_repaint();
                         });
                     }
+                    BackendCmd::CheckProStatus {
+                        billing_url,
+                        routing_id_hex,
+                    } => {
+                        bg_handle.spawn(async move {
+                            if let Ok(ent) = meduwire_cli::fetch_pro_entitlement(
+                                &billing_url,
+                                &routing_id_hex,
+                            )
+                            .await
+                            {
+                                let _ = u_tx.send(UiEvent::ProStatusLoaded {
+                                    active: ent.active,
+                                    plan: ent.plan,
+                                });
+                                e_ctx.request_repaint();
+                            }
+                        });
+                    }
+                    BackendCmd::UpgradeToPro {
+                        billing_url,
+                        routing_id_hex,
+                    } => {
+                        bg_handle.spawn(async move {
+                            match meduwire_cli::create_pro_checkout_url(
+                                &billing_url,
+                                &routing_id_hex,
+                            )
+                            .await
+                            {
+                                Ok(url) => {
+                                    let _ = u_tx.send(UiEvent::OpenExternalUrl(url));
+                                }
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
+                    BackendCmd::OpenBillingPortal {
+                        billing_url,
+                        routing_id_hex,
+                    } => {
+                        bg_handle.spawn(async move {
+                            match meduwire_cli::create_pro_portal_url(
+                                &billing_url,
+                                &routing_id_hex,
+                            )
+                            .await
+                            {
+                                Ok(url) => {
+                                    let _ = u_tx.send(UiEvent::OpenExternalUrl(url));
+                                }
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
+                    BackendCmd::FetchSweepstakesStatus {
+                        sweepstakes_contract,
+                        game_contract,
+                        player_address,
+                    } => {
+                        bg_handle.spawn(async move {
+                            let game_opt = if game_contract.trim().is_empty() {
+                                None
+                            } else {
+                                Some(game_contract.as_str())
+                            };
+                            match meduwire_coating_sweepstakes::fetch_sweepstakes_status(
+                                meduwire_coating_sweepstakes::DEFAULT_STARKNET_RPC,
+                                &sweepstakes_contract,
+                                game_opt,
+                                &player_address,
+                            )
+                            .await
+                            {
+                                Ok(st) => {
+                                    let _ = u_tx.send(UiEvent::SweepstakesStatusLoaded(st));
+                                }
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
+                    BackendCmd::BuySweepstakesLots {
+                        url,
+                        token,
+                        sweepstakes_contract,
+                        game_contract,
+                        player_address,
+                        count,
+                    } => {
+                        bg_handle.spawn(async move {
+                            let tk = match meduwire_coating_thornkey::ThornKeyLoopbackClient::new(&url, &token) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                    e_ctx.request_repaint();
+                                    return;
+                                }
+                            };
+                            match meduwire_coating_sweepstakes::buy_lots_via_thornkey(
+                                &tk,
+                                &sweepstakes_contract,
+                                count,
+                            )
+                            .await
+                            {
+                                Ok(res) => {
+                                    let _ = u_tx.send(UiEvent::SweepstakesPurchased(res.transaction_hash));
+                                    let game_opt = if game_contract.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(game_contract.as_str())
+                                    };
+                                    if let Ok(st) = meduwire_coating_sweepstakes::fetch_sweepstakes_status(
+                                        meduwire_coating_sweepstakes::DEFAULT_STARKNET_RPC,
+                                        &sweepstakes_contract,
+                                        game_opt,
+                                        &player_address,
+                                    )
+                                    .await
+                                    {
+                                        let _ = u_tx.send(UiEvent::SweepstakesStatusLoaded(st));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = u_tx.send(UiEvent::Error(e));
+                                }
+                            }
+                            e_ctx.request_repaint();
+                        });
+                    }
                     BackendCmd::ThornKeyFetchBalances { url, token } => {
                         bg_handle.spawn(async move {
                             match meduwire_coating_thornkey::ThornKeyLoopbackClient::new(&url, &token) {
@@ -1798,6 +1976,15 @@ impl MeduWireApp {
             downloading_media: std::collections::HashSet::new(),
             media_errors: std::collections::HashMap::new(),
             image_textures: std::collections::HashMap::new(),
+            pro_active: false,
+            pro_plan: "free".to_string(),
+            billing_url_input: std::env::var("MEDUWIRE_BILLING_URL")
+                .unwrap_or_else(|_| meduwire_cli::DEFAULT_BILLING_URL.to_string()),
+            sweepstakes_contract_input: std::env::var("MEDUWIRE_SWEEPSTAKES_CONTRACT")
+                .unwrap_or_default(),
+            gos_contract_input: std::env::var("MEDUWIRE_GOS_CONTRACT").unwrap_or_default(),
+            show_sweepstakes_contracts: false,
+            sweepstakes_status: None,
         }
     }
 
@@ -1822,10 +2009,14 @@ impl MeduWireApp {
                     self.onboarded = true;
                     self.has_saved_account = true;
                     self.invite_uri = invite_uri;
-                    self.routing_id_hex = routing_id_hex;
+                    self.routing_id_hex = routing_id_hex.clone();
                     self.contacts = contacts;
                     self.onboarding_error = None;
                     self.status_banner = None;
+                    let _ = self.cmd_tx.send(BackendCmd::CheckProStatus {
+                        billing_url: self.billing_url_input.clone(),
+                        routing_id_hex,
+                    });
                 }
                 UiEvent::InboundMessage {
                     sender,
@@ -2060,6 +2251,20 @@ impl MeduWireApp {
                         format!("Deployed ThornKey account! Tx: {tx_hash}")
                     };
                     self.status_banner = Some(note);
+                }
+                UiEvent::ProStatusLoaded { active, plan } => {
+                    self.pro_active = active;
+                    self.pro_plan = plan;
+                }
+                UiEvent::OpenExternalUrl(url) => {
+                    open_path_in_os(std::path::Path::new(&url), false);
+                    self.status_banner = Some("Opened Stripe Checkout in your browser.".into());
+                }
+                UiEvent::SweepstakesStatusLoaded(st) => {
+                    self.sweepstakes_status = Some(st);
+                }
+                UiEvent::SweepstakesPurchased(tx) => {
+                    self.status_banner = Some(format!("Bought Game of Shai lot! Tx: {tx}"));
                 }
                 UiEvent::ThornKeyLocked => {
                     self.thornkey_unlocked = false;
@@ -2299,7 +2504,17 @@ impl MeduWireApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("MeduWire").heading().strong());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("MeduWire").heading().strong());
+                            if self.pro_active {
+                                ui.label(
+                                    egui::RichText::new("⭐ PRO")
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(245, 195, 65)),
+                                );
+                            }
+                        });
                         ui.label(egui::RichText::new("by Heretic City").small().weak());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3154,6 +3369,44 @@ impl MeduWireApp {
                     }
 
                     ui.separator();
+                    ui.label(egui::RichText::new("MeduWire Pro ($7.99/mo SaaS)").strong());
+                    if self.pro_active {
+                        ui.label(
+                            egui::RichText::new(format!("Active Plan: ⭐ {}", self.pro_plan))
+                                .small()
+                                .color(egui::Color32::from_rgb(50, 205, 50)),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Current Plan: Free")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if self.pro_active {
+                            if ui.button("Manage Subscription").clicked() {
+                                let _ = self.cmd_tx.send(BackendCmd::OpenBillingPortal {
+                                    billing_url: self.billing_url_input.clone(),
+                                    routing_id_hex: self.routing_id_hex.clone(),
+                                });
+                            }
+                        } else if ui.button("Upgrade to MeduWire Pro ($7.99/mo)").clicked() {
+                            self.status_banner = Some("Opening Stripe Checkout...".into());
+                            let _ = self.cmd_tx.send(BackendCmd::UpgradeToPro {
+                                billing_url: self.billing_url_input.clone(),
+                                routing_id_hex: self.routing_id_hex.clone(),
+                            });
+                        }
+                        if ui.small_button("Refresh Status").clicked() {
+                            let _ = self.cmd_tx.send(BackendCmd::CheckProStatus {
+                                billing_url: self.billing_url_input.clone(),
+                                routing_id_hex: self.routing_id_hex.clone(),
+                            });
+                        }
+                    });
+
+                    ui.separator();
                     ui.label(egui::RichText::new("ThornKey Coating (0x02 Starknet)").strong());
                     ui.horizontal(|ui| {
                         if ui.button("Open ThornKey Wallet Panel →").clicked() {
@@ -3624,6 +3877,71 @@ impl MeduWireApp {
         });
 
         if !from_onboarding {
+            ui.separator();
+            ui.label(egui::RichText::new("🎲 Sweepstakes · Game of Shai").small().strong());
+            ui.label(egui::RichText::new("0.50 sXRP per ticket").small().weak());
+            if let Some(st) = &self.sweepstakes_status {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Tickets Left: {} · Your Lots: {} · Free: {}",
+                        st.tickets_remaining, st.owned_lots, st.free_lots
+                    ))
+                    .small(),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("Buy 1 Lot (0.50 sXRP)").clicked() {
+                    if self.sweepstakes_contract_input.trim().is_empty() {
+                        self.show_sweepstakes_contracts = true;
+                        self.thornkey_error = Some("Enter Sweepstakes contract 0x... first.".into());
+                    } else if let Some(addr) = self.thornkey_address.clone() {
+                        self.thornkey_error = None;
+                        let _ = self.cmd_tx.send(BackendCmd::BuySweepstakesLots {
+                            url: self.thornkey_url_input.clone(),
+                            token: self.thornkey_token_input.clone(),
+                            sweepstakes_contract: self.sweepstakes_contract_input.clone(),
+                            game_contract: self.gos_contract_input.clone(),
+                            player_address: addr,
+                            count: 1,
+                        });
+                    }
+                }
+                if ui.small_button("Play GoS ↗").clicked() {
+                    let gos_url = std::env::var("MEDUWIRE_GOS_URL").unwrap_or_else(|_| {
+                        r"C:\Users\w11gpt\source\repos\GameOfShai\dist\index.html".to_string()
+                    });
+                    open_path_in_os(std::path::Path::new(&gos_url), false);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("Refresh Lots").clicked() {
+                    if let Some(addr) = self.thornkey_address.clone() {
+                        if !self.sweepstakes_contract_input.trim().is_empty() {
+                            let _ = self.cmd_tx.send(BackendCmd::FetchSweepstakesStatus {
+                                sweepstakes_contract: self.sweepstakes_contract_input.clone(),
+                                game_contract: self.gos_contract_input.clone(),
+                                player_address: addr,
+                            });
+                        }
+                    }
+                }
+                if ui.small_button("Contracts").clicked() {
+                    self.show_sweepstakes_contracts = !self.show_sweepstakes_contracts;
+                }
+            });
+            if self.show_sweepstakes_contracts {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.sweepstakes_contract_input)
+                        .hint_text("Sweepstakes contract 0x...")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gos_contract_input)
+                        .hint_text("GameOfShai contract 0x...")
+                        .desired_width(f32::INFINITY),
+                );
+            }
+
             ui.separator();
             ui.label(egui::RichText::new("ThornKey Portable Backup").small().strong());
             ui.add(

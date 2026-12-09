@@ -2301,6 +2301,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "meduwire-coating-sweepstakes"
+version = "0.1.0"
+dependencies = [
+ "meduwire-coating-thornkey",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha3",
+ "tokio",
+]
+
+[[package]]
 name = "meduwire-coating-thornkey"
 version = "0.1.0"
 dependencies = [
@@ -2348,6 +2360,7 @@ dependencies = [
  "hex",
  "image",
  "meduwire-cli",
+ "meduwire-coating-sweepstakes",
  "meduwire-coating-thornkey",
  "meduwire-crypto",
  "meduwire-storage",

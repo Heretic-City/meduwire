@@ -28,7 +28,7 @@
 
   class MeduWireChannel extends HTMLElement {
     static get observedAttributes() {
-      return ["room", "mode", "tier", "relay", "wasm-url", "coating", "thornkey-url"];
+      return ["room", "mode", "tier", "relay", "wasm-url", "coating", "thornkey-url", "sweepstakes-url", "gos-url"];
     }
 
     constructor() {
@@ -79,6 +79,12 @@
     }
     get thornkeyUrl() {
       return this.getAttribute("thornkey-url") || "./coatings/thornkey.js";
+    }
+    get sweepstakesUrl() {
+      return this.getAttribute("sweepstakes-url") || "./coatings/sweepstakes.js";
+    }
+    get gosUrl() {
+      return this.getAttribute("gos-url") || "./gos";
     }
     get thornkeyProvider() {
       return this._thornkey ? this._thornkey.provider : null;
@@ -246,10 +252,12 @@
           <span id="tk-status">Coating: Guest (0x01)</span>
           <div style="display:flex;gap:6px;">
             <button type="button" class="tk-btn-sm" id="tk-toggle">ThornKey Wallet</button>
+            <button type="button" class="tk-btn-sm hidden" id="gos-toggle">🎲 Game of Shai</button>
             <button type="button" class="tk-btn-sm tk-btn-accent hidden" id="tk-auth">Sign In (0x02)</button>
           </div>
         </div>
         <div class="tk-slot hidden" id="tk-slot"></div>
+        <div class="tk-slot hidden" id="gos-slot"></div>
         <div class="log" id="log"></div>
         <div class="compose">
           <input id="input" type="text" placeholder="Message #${this.escape(this.roomName)} (PQ E2EE)..." />
@@ -293,9 +301,13 @@
       });
 
       const tkToggle = this.shadowRoot.getElementById("tk-toggle");
+      const gosToggle = this.shadowRoot.getElementById("gos-toggle");
       const tkAuth = this.shadowRoot.getElementById("tk-auth");
       if (tkToggle) {
         tkToggle.addEventListener("click", () => this.toggleThornKey());
+      }
+      if (gosToggle) {
+        gosToggle.addEventListener("click", () => this.toggleGameOfShai());
       }
       if (tkAuth) {
         tkAuth.addEventListener("click", () => this.authenticateWithThornKey());
@@ -328,6 +340,8 @@
         this._thornkey = { tk, vault, signer, widget, provider };
         if (tkStatus) tkStatus.textContent = "Coating: meduwire-coating-thornkey";
         if (tkAuth) tkAuth.classList.remove("hidden");
+        const gosToggle = this.shadowRoot.getElementById("gos-toggle");
+        if (gosToggle) gosToggle.classList.remove("hidden");
         return this._thornkey;
       } catch (err) {
         if (tkStatus) tkStatus.textContent = `ThornKey load error: ${err}`;
@@ -342,6 +356,20 @@
       tkSlot.classList.toggle("hidden", !this._thornkeyOpen);
       if (this._thornkeyOpen) {
         await this.ensureThornKeyMounted();
+      }
+    }
+
+    async toggleGameOfShai() {
+      const gosSlot = this.shadowRoot.getElementById("gos-slot");
+      if (!gosSlot) return;
+      const show = gosSlot.classList.toggle("hidden") === false;
+      if (show && !this._gosHandle) {
+        const bundle = await this.ensureThornKeyMounted();
+        const sw = await import(this.sweepstakesUrl);
+        this._gosHandle = sw.mountGameOfShai(gosSlot, {
+          provider: bundle ? bundle.provider : null,
+          baseUrl: this.gosUrl,
+        });
       }
     }
 

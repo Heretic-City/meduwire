@@ -14,6 +14,7 @@ meduwire-crypto = { path = "../meduwire-crypto" }
 meduwire-storage = { path = "../meduwire-storage" }
 meduwire-cli = { path = "../meduwire-cli" }
 meduwire-coating-thornkey = { path = "../meduwire-coating-thornkey" }
+meduwire-coating-sweepstakes = { path = "../meduwire-coating-sweepstakes" }
 eframe = { workspace = true }
 egui = { workspace = true }
 tokio = { workspace = true }
