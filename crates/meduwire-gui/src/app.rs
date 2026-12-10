@@ -366,6 +366,7 @@ pub struct MeduWireApp {
     gos_contract_input: String,
     show_sweepstakes_contracts: bool,
     sweepstakes_status: Option<meduwire_coating_sweepstakes::SweepstakesStatus>,
+    web3_coatings_enabled: bool,
 }
 
 fn default_downloads_dir() -> std::path::PathBuf {
@@ -1978,6 +1979,9 @@ impl MeduWireApp {
             image_textures: std::collections::HashMap::new(),
             pro_active: false,
             pro_plan: "free".to_string(),
+            web3_coatings_enabled: std::env::var("MEDUWIRE_COATINGS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
             billing_url_input: std::env::var("MEDUWIRE_BILLING_URL")
                 .unwrap_or_else(|_| meduwire_cli::DEFAULT_BILLING_URL.to_string()),
             sweepstakes_contract_input: std::env::var("MEDUWIRE_SWEEPSTAKES_CONTRACT")
@@ -2216,6 +2220,7 @@ impl MeduWireApp {
                     self.thornkey_address = Some(address.clone());
                     self.thornkey_unlocked = true;
                     self.thornkey_has_vault = true;
+                    self.web3_coatings_enabled = true;
                     self.thornkey_error = None;
                     self.status_banner = Some(format!("Signed in via ThornKey (0x02): {address}"));
                     self.show_settings_modal = false;
@@ -2396,12 +2401,34 @@ impl MeduWireApp {
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui.small_button("🔑 ThornKey Wallet (0x02)").clicked() {
-                                self.show_onboarding_thornkey = !self.show_onboarding_thornkey;
-                                if self.show_onboarding_thornkey
-                                    && !self.thornkey_daemon_ready
-                                    && !self.thornkey_daemon_starting
-                                {
+                            if ui.small_button("Restore from Backup").clicked() {
+                                self.show_restore_backup = !self.show_restore_backup;
+                            }
+                            if self.web3_coatings_enabled {
+                                if ui.small_button("🔑 ThornKey Wallet (0x02)").clicked() {
+                                    self.show_onboarding_thornkey = !self.show_onboarding_thornkey;
+                                    if self.show_onboarding_thornkey
+                                        && !self.thornkey_daemon_ready
+                                        && !self.thornkey_daemon_starting
+                                    {
+                                        self.thornkey_daemon_starting = true;
+                                        let _ = self.cmd_tx.send(BackendCmd::ThornKeyEnsureDaemon {
+                                            url: self.thornkey_url_input.clone(),
+                                            token: self.thornkey_token_input.clone(),
+                                        });
+                                    }
+                                }
+                                if ui.small_button("Manual Starknet").clicked() {
+                                    self.show_starknet_advanced = !self.show_starknet_advanced;
+                                }
+                            } else if ui
+                                .small_button("Web3 / Heretic City →")
+                                .on_hover_text("Enable ThornKey Starknet & Game of Shai coatings")
+                                .clicked()
+                            {
+                                self.web3_coatings_enabled = true;
+                                self.show_onboarding_thornkey = true;
+                                if !self.thornkey_daemon_ready && !self.thornkey_daemon_starting {
                                     self.thornkey_daemon_starting = true;
                                     let _ = self.cmd_tx.send(BackendCmd::ThornKeyEnsureDaemon {
                                         url: self.thornkey_url_input.clone(),
@@ -2409,18 +2436,9 @@ impl MeduWireApp {
                                     });
                                 }
                             }
-                            if ui.small_button("Restore from Backup").clicked() {
-                                self.show_restore_backup = !self.show_restore_backup;
-                            }
-                            if ui
-                                .small_button("Manual Starknet")
-                                .clicked()
-                            {
-                                self.show_starknet_advanced = !self.show_starknet_advanced;
-                            }
                         });
 
-                        if self.show_onboarding_thornkey {
+                        if self.web3_coatings_enabled && self.show_onboarding_thornkey {
                             ui.separator();
                             self.render_thornkey_vault_controls(ui, true);
                         }
@@ -2812,26 +2830,28 @@ impl MeduWireApp {
                             self.backup_exported_text = None;
                             self.show_settings_modal = true;
                         }
-                        let tk_btn_label = if self.thornkey_unlocked {
-                            "🔑 Wallet"
-                        } else {
-                            "🔑"
-                        };
-                        if ui
-                            .selectable_label(self.show_thornkey_panel, tk_btn_label)
-                            .on_hover_text("Toggle ThornKey Wallet Panel")
-                            .clicked()
-                        {
-                            self.show_thornkey_panel = !self.show_thornkey_panel;
-                            if self.show_thornkey_panel
-                                && !self.thornkey_daemon_ready
-                                && !self.thornkey_daemon_starting
+                        if self.web3_coatings_enabled {
+                            let tk_btn_label = if self.thornkey_unlocked {
+                                "🔑 Wallet"
+                            } else {
+                                "🔑"
+                            };
+                            if ui
+                                .selectable_label(self.show_thornkey_panel, tk_btn_label)
+                                .on_hover_text("Toggle ThornKey Wallet Panel")
+                                .clicked()
                             {
-                                self.thornkey_daemon_starting = true;
-                                let _ = self.cmd_tx.send(BackendCmd::ThornKeyEnsureDaemon {
-                                    url: self.thornkey_url_input.clone(),
-                                    token: self.thornkey_token_input.clone(),
-                                });
+                                self.show_thornkey_panel = !self.show_thornkey_panel;
+                                if self.show_thornkey_panel
+                                    && !self.thornkey_daemon_ready
+                                    && !self.thornkey_daemon_starting
+                                {
+                                    self.thornkey_daemon_starting = true;
+                                    let _ = self.cmd_tx.send(BackendCmd::ThornKeyEnsureDaemon {
+                                        url: self.thornkey_url_input.clone(),
+                                        token: self.thornkey_token_input.clone(),
+                                    });
+                                }
                             }
                         }
                     });
@@ -3407,42 +3427,53 @@ impl MeduWireApp {
                     });
 
                     ui.separator();
-                    ui.label(egui::RichText::new("ThornKey Coating (0x02 Starknet)").strong());
-                    ui.horizontal(|ui| {
-                        if ui.button("Open ThornKey Wallet Panel →").clicked() {
-                            self.show_thornkey_panel = true;
-                            self.show_settings_modal = false;
-                            if !self.thornkey_daemon_ready && !self.thornkey_daemon_starting {
+                    ui.checkbox(
+                        &mut self.web3_coatings_enabled,
+                        "Heretic City / Web3 Coatings (ThornKey & Game of Shai)",
+                    );
+                    if !self.web3_coatings_enabled {
+                        self.show_thornkey_panel = false;
+                    }
+
+                    if self.web3_coatings_enabled {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("ThornKey Coating (0x02 Starknet)").strong());
+                        ui.horizontal(|ui| {
+                            if ui.button("Open ThornKey Wallet Panel →").clicked() {
+                                self.show_thornkey_panel = true;
+                                self.show_settings_modal = false;
+                                if !self.thornkey_daemon_ready && !self.thornkey_daemon_starting {
+                                    self.thornkey_daemon_starting = true;
+                                    let _ = self.cmd_tx.send(BackendCmd::ThornKeyEnsureDaemon {
+                                        url: self.thornkey_url_input.clone(),
+                                        token: self.thornkey_token_input.clone(),
+                                    });
+                                }
+                            }
+                            if ui.small_button("Advanced Manual Loopback").clicked() {
+                                self.show_thornkey_advanced = !self.show_thornkey_advanced;
+                            }
+                        });
+                        if self.show_thornkey_advanced {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.thornkey_url_input)
+                                    .hint_text("http://127.0.0.1:4312")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.thornkey_token_input)
+                                    .password(true)
+                                    .hint_text("Bearer token")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if ui.small_button("Connect Manual Loopback").clicked() {
                                 self.thornkey_daemon_starting = true;
                                 let _ = self.cmd_tx.send(BackendCmd::ThornKeyEnsureDaemon {
                                     url: self.thornkey_url_input.clone(),
                                     token: self.thornkey_token_input.clone(),
                                 });
                             }
-                        }
-                        if ui.small_button("Advanced Manual Loopback").clicked() {
-                            self.show_thornkey_advanced = !self.show_thornkey_advanced;
-                        }
-                    });
-                    if self.show_thornkey_advanced {
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.thornkey_url_input)
-                                .hint_text("http://127.0.0.1:4312")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.thornkey_token_input)
-                                .password(true)
-                                .hint_text("Bearer token")
-                                .desired_width(f32::INFINITY),
-                        );
-                        if ui.small_button("Connect Manual Loopback").clicked() {
-                            self.thornkey_daemon_starting = true;
-                            let _ = self.cmd_tx.send(BackendCmd::ThornKeyEnsureDaemon {
-                                url: self.thornkey_url_input.clone(),
-                                token: self.thornkey_token_input.clone(),
-                            });
                         }
                     }
 
@@ -4047,7 +4078,9 @@ impl eframe::App for MeduWireApp {
                 }
             }
             self.render_sidebar(ctx);
-            self.render_thornkey_panel(ctx);
+            if self.web3_coatings_enabled {
+                self.render_thornkey_panel(ctx);
+            }
             self.render_chat_pane(ctx);
             self.render_modals(ctx);
         }

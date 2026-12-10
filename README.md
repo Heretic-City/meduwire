@@ -32,4 +32,12 @@ cargo test --workspace
 cargo build --release -p meduwire-relay -p meduwire-gui -p meduwire-cli
 ```
 
+### Windows (`x86_64-pc-windows-gnu`) Build Note
+`meduwire-gui` now links `-lshlwapi` (pulled in by `eframe` / `accesskit_windows` / `webbrowser`), which is not included in Rust's minimal `self-contained` MinGW libraries. Because overriding `linker` or `rustflags` in `.cargo/config.toml` disables Rust's `self-contained` `dlltool.exe`, prepend the bundled `tools\w64devkit\bin` to `PATH` before building `meduwire-gui`:
+
+```powershell
+$env:PATH = "$PWD\tools\w64devkit\bin;" + $env:PATH
+cargo build --release -p meduwire-relay -p meduwire-gui -p meduwire-cli
+```
+
 See [ROADMAP.md](ROADMAP.md) for upcoming phases through **True Launch**.
